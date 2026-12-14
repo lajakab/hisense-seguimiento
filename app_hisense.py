@@ -40,6 +40,20 @@ def calcular_dias_habiles(fecha_ini: pd.Timestamp, fecha_fin: pd.Timestamp) -> i
     return dias
 
 
+def buscar_corte_calendario_cercano(fecha_actual: pd.Timestamp, fechas_ordenadas: list, dias_atras: int):
+    """Encuentra la fecha de descarga anterior más cercana a N días calendario atrás."""
+    anteriores = [f for f in fechas_ordenadas if pd.Timestamp(f) < pd.Timestamp(fecha_actual)]
+    if not anteriores:
+        return None, 0
+    objetivo = pd.Timestamp(fecha_actual) - timedelta(days=dias_atras)
+    mejor_fecha = min(
+        anteriores,
+        key=lambda f: abs((pd.Timestamp(f) - objetivo).days),
+    )
+    dias_reales = (pd.Timestamp(fecha_actual) - pd.Timestamp(mejor_fecha)).days
+    return mejor_fecha, dias_reales
+
+
 def buscar_corte_habil_cercano(fecha_actual: pd.Timestamp, fechas_ordenadas: list, objetivo_habiles: int):
     """Encuentra la fecha de descarga anterior más cercana a N días hábiles."""
     anteriores = [f for f in fechas_ordenadas if pd.Timestamp(f) < pd.Timestamp(fecha_actual)]
@@ -133,6 +147,36 @@ def cargar_datos() -> pd.DataFrame:
     return preparar_dataframe(raw)
 
 
+def clasificar_rango_dias(dias) -> str:
+    if pd.isna(dias):
+        return "Sin fecha (>300d)"
+    if dias <= 4:
+        return "1. <= 4 días"
+    if dias < 7:
+        return "2. 5 a 6 días"
+    if dias < 15:
+        return "3. 7 a 14 días"
+    if dias < 20:
+        return "4. 15 a 19 días"
+    if dias < 30:
+        return "5. 20 a 29 días"
+    return "6. >= 30 días"
+
+
+def fmt_pct_diff(diff: int, base: int) -> str:
+    if base > 0:
+        return f"{(diff / base) * 100:+.1f}%"
+    if diff == 0:
+        return "0.0%"
+    return "N/A"
+
+
+def fmt_pct_share(num: int, den: int) -> str:
+    if den > 0:
+        return f"{(num / den) * 100:.1f}%"
+    return "0.0%"
+
+
 def render_tarjeta_html(titulo: str, valor: str, subtitulo: str, borde_color: str, fondo_badge: str = "#f8fafc", texto_color: str = "#0f172a"):
     st.markdown(
         f"""
@@ -147,8 +191,8 @@ def render_tarjeta_html(titulo: str, valor: str, subtitulo: str, borde_color: st
             margin-bottom: 8px;
         ">
             <div style="font-size: 0.78rem; font-weight: 700; color: #475569; text-transform: uppercase;">{titulo}</div>
-            <div style="font-size: 1.55rem; font-weight: 800; color: {texto_color}; line-height: 1.2; margin: 4px 0;">{valor}</div>
-            <div style="font-size: 0.75rem; color: #64748b;">{subtitulo}</div>
+            <div style="font-size: 1.48rem; font-weight: 800; color: {texto_color}; line-height: 1.2; margin: 4px 0;">{valor}</div>
+            <div style="font-size: 0.75rem; color: #334155;">{subtitulo}</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -170,16 +214,23 @@ def calcular_metricas_flujo_cortes(df_in: pd.DataFrame, fechas_ord: list) -> pd.
             cerrados_ids = prev_ids - act_ids
 
         vc_status = sub["Order Status"].value_counts().to_dict()
+        ack_c = int(vc_status.get("Acknowledged", 0))
+        asg_c = int(vc_status.get("Assigned", 0))
+        cmp_c = int(vc_status.get("Completed Repair", 0))
+        can_c = int(vc_status.get("Canceled", 0))
+
         filas.append({
             "Fecha": pd.Timestamp(f_act),
             "Fecha_Str": pd.Timestamp(f_act).strftime("%d/%m/%Y"),
             "Total_Activas": len(sub),
             "Nuevos_Ingresos": len(nuevos_ids),
             "Cerrados_Salientes": len(cerrados_ids),
-            "Acknowledged": int(vc_status.get("Acknowledged", 0)),
-            "Assigned": int(vc_status.get("Assigned", 0)),
-            "Canceled": int(vc_status.get("Canceled", 0)),
-            "Completed_Repair": int(vc_status.get("Completed Repair", 0)),
+            "Acknowledged": ack_c,
+            "Assigned": asg_c,
+            "Ack_Mas_Asg": ack_c + asg_c,
+            "Completed_Repair": cmp_c,
+            "Canceled": can_c,
+            "Comp_Mas_Canc": cmp_c + can_c,
             "Prom_Dias": round(float(sub["Process_Days_Valid"].mean()), 1) if sub["Process_Days_Valid"].notna().any() else 0.0,
             "Criticas_15": int((sub["Process_Days_Valid"] >= 15).sum()),
         })
@@ -237,6 +288,7 @@ if df.empty:
 
 fechas_disponibles = sorted(df["Fecha_Descarga"].unique())
 fecha_ultima = fechas_disponibles[-1]
+fecha_inicial_hist = fechas_disponibles[0]
 
 # ==============================================================================
 # BARRA LATERAL (FILTROS ESTRUCTURALES)
@@ -293,15 +345,16 @@ st.title("📊 Torre de Control Operativo - Órdenes de Servicio Hisense")
 
 idx_sel = fechas_disponibles.index(fecha_sel)
 fecha_prev = fechas_disponibles[idx_sel - 1] if idx_sel > 0 else None
+dias_cal_prev = (pd.Timestamp(fecha_sel) - pd.Timestamp(fecha_prev)).days if fecha_prev is not None else 0
 dias_hab_prev = calcular_dias_habiles(fecha_prev, fecha_sel) if fecha_prev is not None else 0
-fecha_7d, dias_hab_7d = buscar_corte_habil_cercano(fecha_sel, fechas_disponibles, 7)
+fecha_7d, dias_cal_7d = buscar_corte_calendario_cercano(fecha_sel, fechas_disponibles, 7)
 fecha_15d, dias_hab_15d = buscar_corte_habil_cercano(fecha_sel, fechas_disponibles, 15)
 
 st.caption(
     f"Corte activo: **{pd.Timestamp(fecha_sel).strftime('%d/%m/%Y')}** | "
-    f"Día anterior: **{pd.Timestamp(fecha_prev).strftime('%d/%m/%Y') if fecha_prev is not None else 'N/A'}** ({dias_hab_prev}d háb.) | "
-    f"Ref. ~7d hábiles: **{pd.Timestamp(fecha_7d).strftime('%d/%m/%Y') if fecha_7d is not None else 'N/A'}** ({dias_hab_7d}d háb.) | "
-    f"Ref. ~15d hábiles: **{pd.Timestamp(fecha_15d).strftime('%d/%m/%Y') if fecha_15d is not None else 'N/A'}** ({dias_hab_15d}d háb.)"
+    f"Corte anterior: **{pd.Timestamp(fecha_prev).strftime('%d/%m/%Y') if fecha_prev is not None else 'N/A'}** | "
+    f"Corte ~7d atrás: **{pd.Timestamp(fecha_7d).strftime('%d/%m/%Y') if fecha_7d is not None else 'N/A'}** ({dias_cal_7d}d cal.) | "
+    f"Corte inicial: **{pd.Timestamp(fecha_inicial_hist).strftime('%d/%m/%Y')}**"
 )
 
 # Panel de filtros rápidos DENTRO de la hoja
@@ -336,8 +389,8 @@ with st.container():
             "⚖️ Comparar tarjetas vs.:",
             options=[
                 "Día anterior disponible",
-                "Corte cercano ~7 días hábiles",
-                "Corte cercano ~15 días hábiles",
+                "Corte cercano ~7 días atrás",
+                "Corte inicial disponible",
             ],
         )
 
@@ -353,19 +406,19 @@ if st_sel:
 # Determinar fecha de comparación elegida
 if ref_comp == "Día anterior disponible":
     fecha_comp = fecha_prev
-    etiqueta_comp = f"vs. {pd.Timestamp(fecha_comp).strftime('%d/%m/%Y')} ({dias_hab_prev}d háb.)" if fecha_comp is not None else "Sin corte previo"
-elif ref_comp == "Corte cercano ~7 días hábiles":
+    etiqueta_comp = f"vs. {pd.Timestamp(fecha_comp).strftime('%d/%m/%Y')}" if fecha_comp is not None else "Sin corte previo"
+elif ref_comp == "Corte cercano ~7 días atrás":
     fecha_comp = fecha_7d
-    etiqueta_comp = f"vs. {pd.Timestamp(fecha_comp).strftime('%d/%m/%Y')} ({dias_hab_7d}d háb.)" if fecha_comp is not None else "Sin corte previo"
+    etiqueta_comp = f"vs. {pd.Timestamp(fecha_comp).strftime('%d/%m/%Y')} ({dias_cal_7d}d)" if fecha_comp is not None else "Sin corte previo"
 else:
-    fecha_comp = fecha_15d
-    etiqueta_comp = f"vs. {pd.Timestamp(fecha_comp).strftime('%d/%m/%Y')} ({dias_hab_15d}d háb.)" if fecha_comp is not None else "Sin corte previo"
+    fecha_comp = fecha_inicial_hist if pd.Timestamp(fecha_inicial_hist) < pd.Timestamp(fecha_sel) else None
+    etiqueta_comp = f"vs. Inicial {pd.Timestamp(fecha_comp).strftime('%d/%m/%Y')}" if fecha_comp is not None else "Sin corte previo"
 
 df_corte = df_filtrado[df_filtrado["Fecha_Descarga"] == fecha_sel].copy()
 df_comp = df_filtrado[df_filtrado["Fecha_Descarga"] == fecha_comp].copy() if fecha_comp is not None else pd.DataFrame(columns=df_filtrado.columns)
 
 # ==============================================================================
-# PESTAÑAS PRINCIPALES (6 EXISTENTES + 2 NUEVAS)
+# PESTAÑAS PRINCIPALES (8 PESTAÑAS)
 # ==============================================================================
 (
     tab_resumen,
@@ -378,7 +431,7 @@ df_comp = df_filtrado[df_filtrado["Fecha_Descarga"] == fecha_comp].copy() if fec
     tab_diagnostico,
 ) = st.tabs([
     "🏠 Resumen Ejecutivo y Alertas",
-    "📥 Nuevos Ingresos y Cierres (1d / 7d / 15d)",
+    "📥 Nuevos Ingresos y Cierres (1d / 7d / Inicial)",
     "🏪 Análisis por Tienda / Retail",
     "🗺️ Análisis por Región (BY)",
     "⏳ Estancamiento (>4, >5, >7 días)",
@@ -616,118 +669,335 @@ with tab_resumen:
         st.dataframe(res_mod, use_container_width=True, height=360, hide_index=True)
 
 # ==============================================================================
-# TAB 2: NUEVOS INGRESOS Y CIERRES (HOY VS AYER, ~7 DÍAS Y ~15 DÍAS HÁBILES)
+# TAB 2: NUEVOS INGRESOS, CIERRES Y MIGRACIÓN DE RANGOS (CORTE ANTERIOR / 7D / INICIAL)
 # ==============================================================================
 with tab_nuevos:
-    st.subheader("📥 Evolución de Nuevos Ingresos, Cierres y Comparativo 1d / ~7d / ~15d Hábiles")
+    st.subheader("📥 Nuevos Ingresos, Transiciones de Estado y Movimiento entre Rangos")
 
+    f_hoy_str = pd.Timestamp(fecha_sel).strftime("%d/%m/%Y")
+    f_prev_str = pd.Timestamp(fecha_prev).strftime("%d/%m/%Y") if fecha_prev is not None else "N/A"
+    f_7d_str = pd.Timestamp(fecha_7d).strftime("%d/%m/%Y") if fecha_7d is not None else "N/A"
+    fecha_ini_ref = fecha_inicial_hist if pd.Timestamp(fecha_inicial_hist) < pd.Timestamp(fecha_sel) else None
+    f_ini_str = pd.Timestamp(fecha_ini_ref).strftime("%d/%m/%Y") if fecha_ini_ref is not None else "N/A"
+
+    st.caption(
+        f"Ventanas comparadas contra **{f_hoy_str}**: "
+        f"1) Corte anterior disponible: **{f_prev_str}** | "
+        f"2) Hace ~7 días: **{f_7d_str}** ({dias_cal_7d}d atrás) | "
+        f"3) Corte inicial disponible: **{f_ini_str}**"
+    )
+
+    ESTADOS_ACTIVOS = {"acknowledged", "assigned"}
+    ESTADOS_CERRADOS = {"completed repair", "canceled"}
+
+    def analizar_ventana_estados(f_ref):
+        if f_ref is None:
+            return None
+        sub_r = df_filtrado[df_filtrado["Fecha_Descarga"] == f_ref]
+        act_r = sub_r[sub_r["Order Status"].str.lower().isin(ESTADOS_ACTIVOS)]
+        cer_r = sub_r[sub_r["Order Status"].str.lower().isin(ESTADOS_CERRADOS)]
+        return {
+            "total": len(sub_r),
+            "ids_todos": set(sub_r["Order ID"].unique()),
+            "act_count": len(act_r),
+            "ids_act": set(act_r["Order ID"].unique()),
+            "cer_count": len(cer_r),
+            "ids_cer": set(cer_r["Order ID"].unique()),
+        }
+
+    # Datos corte actual
+    df_act_hoy = df_corte[df_corte["Order Status"].str.lower().isin(ESTADOS_ACTIVOS)].copy()
+    df_cer_hoy = df_corte[df_corte["Order Status"].str.lower().isin(ESTADOS_CERRADOS)].copy()
+
+    ack_hoy = int((df_corte["Order Status"].str.lower() == "acknowledged").sum())
+    asg_hoy = int((df_corte["Order Status"].str.lower() == "assigned").sum())
+    tot_act_hoy = len(df_act_hoy)
+    ids_act_hoy = set(df_act_hoy["Order ID"].unique())
+
+    cmp_hoy = int((df_corte["Order Status"].str.lower() == "completed repair").sum())
+    can_hoy = int((df_corte["Order Status"].str.lower() == "canceled").sum())
+    tot_cer_hoy = len(df_cer_hoy)
+    ids_cer_hoy = set(df_cer_hoy["Order ID"].unique())
+
+    v_prev = analizar_ventana_estados(fecha_prev)
+    v_7d = analizar_ventana_estados(fecha_7d)
+    v_ini = analizar_ventana_estados(fecha_ini_ref)
+
+    # --------------------------------------------------------------------------
+    # BLOQUE 1: TARJETAS DE ORDER STATUS ACTIVOS (ACKNOWLEDGED + ASSIGNED)
+    # --------------------------------------------------------------------------
+    st.markdown("### 1. Órdenes Activas (`Acknowledged + Assigned` sumados)")
+    c_act1, c_act2, c_act3, c_act4 = st.columns(4)
+
+    with c_act1:
+        render_tarjeta_html(
+            f"TOTAL ACK + ASSIGNED ({f_hoy_str})",
+            f"{tot_act_hoy:,} ODS",
+            f"Acknowledged: <b>{ack_hoy:,}</b> | Assigned: <b>{asg_hoy:,}</b> ({fmt_pct_share(tot_act_hoy, len(df_corte))} del corte)",
+            "#2563eb",
+            "#eff6ff",
+            "#1e3a8a",
+        )
+
+    with c_act2:
+        if v_prev is not None:
+            nuevas_act_prev = len(ids_act_hoy - v_prev["ids_act"])
+            diff_act_prev = tot_act_hoy - v_prev["act_count"]
+            color_b = "#dc2626" if diff_act_prev > 0 else "#16a34a"
+            color_f = "#fef2f2" if diff_act_prev > 0 else "#f0fdf4"
+            render_tarjeta_html(
+                f"NUEVAS EN ACK+ASG VS. ANTERIOR ({f_prev_str})",
+                f"+{nuevas_act_prev:,} nuevas ({fmt_pct_share(nuevas_act_prev, tot_act_hoy)})",
+                f"Base {f_prev_str}: <b>{v_prev['act_count']:,}</b> | Var. neta: <b>{diff_act_prev:+d} ({fmt_pct_diff(diff_act_prev, v_prev['act_count'])})</b>",
+                color_b,
+                color_f,
+                "#0f172a",
+            )
+        else:
+            render_tarjeta_html("NUEVAS VS. ANTERIOR", "Primer corte", "No hay fecha anterior disponible", "#64748b")
+
+    with c_act3:
+        if v_7d is not None:
+            nuevas_act_7d = len(ids_act_hoy - v_7d["ids_act"])
+            diff_act_7d = tot_act_hoy - v_7d["act_count"]
+            color_b = "#dc2626" if diff_act_7d > 0 else "#16a34a"
+            color_f = "#fef2f2" if diff_act_7d > 0 else "#f0fdf4"
+            render_tarjeta_html(
+                f"ACK + ASSIGNED VS. HACE ~7 DÍAS ({f_7d_str})",
+                f"{diff_act_7d:+d} ({fmt_pct_diff(diff_act_7d, v_7d['act_count'])})",
+                f"Base {f_7d_str}: <b>{v_7d['act_count']:,}</b> | Nuevas vivas vs {f_7d_str}: <b>{nuevas_act_7d:,} ({fmt_pct_share(nuevas_act_7d, tot_act_hoy)})</b>",
+                color_b,
+                color_f,
+                "#0f172a",
+            )
+        else:
+            render_tarjeta_html("VS. HACE ~7 DÍAS", "N/A", "No hay corte previo a 7 días", "#64748b")
+
+    with c_act4:
+        if v_ini is not None:
+            nuevas_act_ini = len(ids_act_hoy - v_ini["ids_act"])
+            diff_act_ini = tot_act_hoy - v_ini["act_count"]
+            color_b = "#dc2626" if diff_act_ini > 0 else "#16a34a"
+            color_f = "#fef2f2" if diff_act_ini > 0 else "#f0fdf4"
+            render_tarjeta_html(
+                f"ACK + ASSIGNED VS. INICIAL ({f_ini_str})",
+                f"{diff_act_ini:+d} ({fmt_pct_diff(diff_act_ini, v_ini['act_count'])})",
+                f"Base {f_ini_str}: <b>{v_ini['act_count']:,}</b> | Nuevas vivas vs {f_ini_str}: <b>{nuevas_act_ini:,} ({fmt_pct_share(nuevas_act_ini, tot_act_hoy)})</b>",
+                color_b,
+                color_f,
+                "#0f172a",
+            )
+        else:
+            render_tarjeta_html("VS. CORTE INICIAL", "N/A", "Estás visualizando el corte inicial", "#64748b")
+
+    # --------------------------------------------------------------------------
+    # BLOQUE 2: TARJETAS DE COMPLETED REPAIR + CANCELED Y TRANSICIONES DE ESTADO
+    # --------------------------------------------------------------------------
+    st.markdown("### 2. Cierres y Transiciones (`Completed Repair + Canceled` y Salidas de Backlog)")
+    c_cer1, c_cer2, c_cer3, c_cer4 = st.columns(4)
+
+    with c_cer1:
+        render_tarjeta_html(
+            f"COMPLETED + CANCELED ({f_hoy_str})",
+            f"{tot_cer_hoy:,} ODS",
+            f"Completed Repair: <b>{cmp_hoy:,}</b> | Canceled: <b>{can_hoy:,}</b>",
+            "#0d9488",
+            "#f0fdfa",
+            "#115e59",
+        )
+
+    with c_cer2:
+        if v_prev is not None:
+            # Órdenes que estaban en Ack/Asg en corte anterior y pasaron a Completed/Canceled en este corte
+            pasaron_cer_prev = len(ids_cer_hoy & v_prev["ids_act"])
+            # Órdenes que estaban en Ack/Asg en corte anterior y salieron cerradas del reporte activo
+            salieron_cer_prev = len(v_prev["ids_act"] - ids_act_hoy)
+            render_tarjeta_html(
+                f"PASARON A COMP/CANC VS. ANTERIOR ({f_prev_str})",
+                f"{pasaron_cer_prev:,} en corte ({fmt_pct_share(pasaron_cer_prev, v_prev['act_count'])})",
+                f"Salieron cerradas del reporte activo: <b>{salieron_cer_prev:,} ODS ({fmt_pct_share(salieron_cer_prev, v_prev['act_count'])})</b>",
+                "#16a34a",
+                "#f0fdf4",
+                "#14532d",
+            )
+        else:
+            render_tarjeta_html("TRANSICIÓN VS. ANTERIOR", "Primer corte", "No hay fecha anterior disponible", "#64748b")
+
+    with c_cer3:
+        if v_7d is not None:
+            pasaron_cer_7d = len(ids_cer_hoy & v_7d["ids_act"])
+            salieron_cer_7d = len(v_7d["ids_act"] - ids_act_hoy)
+            render_tarjeta_html(
+                f"PASARON A COMP/CANC VS. ~7 DÍAS ({f_7d_str})",
+                f"{pasaron_cer_7d:,} en corte ({fmt_pct_share(pasaron_cer_7d, v_7d['act_count'])})",
+                f"De {v_7d['act_count']:,} activas en {f_7d_str}, cerraron/salieron: <b>{salieron_cer_7d:,} ({fmt_pct_share(salieron_cer_7d, v_7d['act_count'])})</b>",
+                "#16a34a",
+                "#f0fdf4",
+                "#14532d",
+            )
+        else:
+            render_tarjeta_html("TRANSICIÓN VS. ~7 DÍAS", "N/A", "No hay corte previo a 7 días", "#64748b")
+
+    with c_cer4:
+        if v_ini is not None:
+            pasaron_cer_ini = len(ids_cer_hoy & v_ini["ids_act"])
+            salieron_cer_ini = len(v_ini["ids_act"] - ids_act_hoy)
+            render_tarjeta_html(
+                f"PASARON A COMP/CANC VS. INICIAL ({f_ini_str})",
+                f"{pasaron_cer_ini:,} en corte ({fmt_pct_share(pasaron_cer_ini, v_ini['act_count'])})",
+                f"De {v_ini['act_count']:,} activas en {f_ini_str}, cerraron/salieron: <b>{salieron_cer_ini:,} ({fmt_pct_share(salieron_cer_ini, v_ini['act_count'])})</b>",
+                "#16a34a",
+                "#f0fdf4",
+                "#14532d",
+            )
+        else:
+            render_tarjeta_html("TRANSICIÓN VS. INICIAL", "N/A", "Estás visualizando el corte inicial", "#64748b")
+
+    # --------------------------------------------------------------------------
+    # BLOQUE 3: TARJETAS DE ALERTA POR CAMBIO / MIGRACIÓN ENTRE RANGOS DE DÍAS
+    # --------------------------------------------------------------------------
+    st.markdown("### 3. Alerta de Migración entre Rangos de Días (`Process Days` <= 300d)")
+
+    opciones_ref_rango = {}
+    if fecha_prev is not None:
+        opciones_ref_rango[f"Corte Anterior ({f_prev_str})"] = fecha_prev
+    if fecha_7d is not None:
+        opciones_ref_rango[f"Hace ~7 Días ({f_7d_str})"] = fecha_7d
+    if fecha_ini_ref is not None:
+        opciones_ref_rango[f"Corte Inicial ({f_ini_str})"] = fecha_ini_ref
+
+    if opciones_ref_rango:
+        lbl_rango_sel = st.radio(
+            "Comparar movimiento entre rangos contra:",
+            options=list(opciones_ref_rango.keys()),
+            index=0,
+            horizontal=True,
+            key="radio_migracion_rangos",
+        )
+        fecha_base_rango = opciones_ref_rango[lbl_rango_sel]
+        f_base_r_str = pd.Timestamp(fecha_base_rango).strftime("%d/%m/%Y")
+
+        df_hoy_r = df_corte.copy()
+        df_hoy_r["Rango_Hoy"] = df_hoy_r["Process_Days_Valid"].apply(clasificar_rango_dias)
+
+        df_ant_r = df_filtrado[df_filtrado["Fecha_Descarga"] == fecha_base_rango].copy()
+        df_ant_r["Rango_Ant"] = df_ant_r["Process_Days_Valid"].apply(clasificar_rango_dias)
+
+        # Cruzar órdenes presentes en ambos cortes para saber cuántas pasaron de un rango a otro
+        cruce_rangos = pd.merge(
+            df_ant_r[["Order ID", "Rango_Ant", "Process_Days_Valid"]].rename(columns={"Process_Days_Valid": "Dias_Ant"}),
+            df_hoy_r[["Order ID", "Rango_Hoy", "Process_Days_Valid", "Region_Nombre", "Tienda_Nombre", "Service Provider", "In Progress", "Category", "Model Number"]].rename(columns={"Process_Days_Valid": "Dias_Hoy"}),
+            on="Order ID",
+            how="inner",
+        )
+
+        rangos_orden = [
+            ("1. <= 4 días", "<= 4 DÍAS (ÓPTIMO)", True),
+            ("2. 5 a 6 días", "5 A 6 DÍAS (SEGUIMIENTO)", False),
+            ("3. 7 a 14 días", "7 A 14 DÍAS (ALERTA)", False),
+            ("4. 15 a 19 días", "15 A 19 DÍAS (CRÍTICO)", False),
+            ("5. 20 a 29 días", "20 A 29 DÍAS (MUY CRÍTICO)", False),
+            ("6. >= 30 días", ">= 30 DÍAS (EXTREMO)", False),
+        ]
+
+        cols_r_cards = st.columns(6)
+        for col_ui, (clave_r, titulo_r, es_rango_optimo) in zip(cols_r_cards, rangos_orden):
+            cnt_hoy_r = int((df_hoy_r["Rango_Hoy"] == clave_r).sum())
+            cnt_ant_r = int((df_ant_r["Rango_Ant"] == clave_r).sum())
+            diff_r = cnt_hoy_r - cnt_ant_r
+
+            # Órdenes que estaban en otro rango en la fecha base y pasaron a este rango hoy
+            entraron_desde_otro = int(
+                ((cruce_rangos["Rango_Hoy"] == clave_r) & (cruce_rangos["Rango_Ant"] != clave_r)).sum()
+            )
+
+            # Regla de color: si aumentan alertas/demoras -> Rojo; si disminuyen -> Verde (en <=4d óptimo es inverso)
+            if es_rango_optimo:
+                mejora = diff_r >= 0
+            else:
+                mejora = diff_r <= 0
+
+            b_color = "#16a34a" if mejora else "#dc2626"
+            f_color = "#f0fdf4" if mejora else "#fef2f2"
+            t_color = "#14532d" if mejora else "#7f1d1d"
+            icono = "🟢" if mejora else "🔴"
+
+            with col_ui:
+                render_tarjeta_html(
+                    titulo_r,
+                    f"{cnt_hoy_r:,} ({diff_r:+d})",
+                    f"{icono} Var: <b>{fmt_pct_diff(diff_r, cnt_ant_r)}</b> vs {f_base_r_str} ({cnt_ant_r})<br>↪ Pasaron a este rango: <b>{entraron_desde_otro:,} ODS</b>",
+                    b_color,
+                    f_color,
+                    t_color,
+                )
+
+        with st.expander(f"📊 Ver Matriz de Movimiento entre Rangos ({f_base_r_str} ➔ {f_hoy_str}) y Órdenes que Subieron de Alerta"):
+            cm1, cm2 = st.columns([1.1, 1.4])
+            with cm1:
+                st.markdown(f"**Matriz de Transición (`{f_base_r_str}` en filas ➔ `{f_hoy_str}` en columnas)**")
+                if not cruce_rangos.empty:
+                    matriz_r = pd.crosstab(
+                        cruce_rangos["Rango_Ant"],
+                        cruce_rangos["Rango_Hoy"],
+                        margins=True,
+                        margins_name="Total",
+                    )
+                    st.dataframe(matriz_r, use_container_width=True)
+                else:
+                    st.info("No hay órdenes coincidentes entre ambos cortes.")
+
+            with cm2:
+                st.markdown("**Órdenes que escalaron a un rango de mayor antigüedad**")
+                escaladas = cruce_rangos[cruce_rangos["Rango_Hoy"] > cruce_rangos["Rango_Ant"]].sort_values(
+                    by=["Dias_Hoy", "Dias_Ant"], ascending=[False, False]
+                )
+                st.dataframe(
+                    escaladas[[
+                        "Order ID", "Rango_Ant", "Rango_Hoy", "Dias_Ant", "Dias_Hoy",
+                        "Region_Nombre", "Tienda_Nombre", "Service Provider", "In Progress", "Category"
+                    ]],
+                    use_container_width=True,
+                    hide_index=True,
+                )
+    else:
+        st.info("Selecciona una fecha posterior al primer corte para ver el movimiento entre rangos.")
+
+    # --------------------------------------------------------------------------
+    # BLOQUE 4: EVOLUCIÓN HISTÓRICA Y DETALLE DE CASOS NUEVOS DEL DÍA
+    # --------------------------------------------------------------------------
+    st.markdown("### 4. Evolución Histórica Diaria y Detalle de Casos Nuevos")
     fechas_ord_base = sorted(df_filtrado["Fecha_Descarga"].unique())
     df_flujo = calcular_metricas_flujo_cortes(df_filtrado, fechas_ord_base)
-
-    def obtener_fila_flujo(f_obj):
-        if f_obj is None or df_flujo.empty:
-            return None
-        sub_f = df_flujo[df_flujo["Fecha"] == pd.Timestamp(f_obj)]
-        return sub_f.iloc[0] if not sub_f.empty else None
-
-    f_hoy = obtener_fila_flujo(fecha_sel)
-    f_ayer = obtener_fila_flujo(fecha_prev)
-    f_7 = obtener_fila_flujo(fecha_7d)
-    f_15 = obtener_fila_flujo(fecha_15d)
-
-    nuevos_hoy = int(f_hoy["Nuevos_Ingresos"]) if f_hoy is not None else 0
-    cerrados_hoy = int(f_hoy["Cerrados_Salientes"]) if f_hoy is not None else 0
-
-    nuevos_ayer = int(f_ayer["Nuevos_Ingresos"]) if f_ayer is not None else 0
-    nuevos_7d_corte = int(f_7["Nuevos_Ingresos"]) if f_7 is not None else 0
-    nuevos_15d_corte = int(f_15["Nuevos_Ingresos"]) if f_15 is not None else 0
-
-    ids_hoy = set(df_corte["Order ID"].unique())
-    ids_7d = set(df_filtrado[df_filtrado["Fecha_Descarga"] == fecha_7d]["Order ID"].unique()) if fecha_7d is not None else set()
-    ids_15d = set(df_filtrado[df_filtrado["Fecha_Descarga"] == fecha_15d]["Order ID"].unique()) if fecha_15d is not None else set()
-
-    nuevos_acum_7d = len(ids_hoy - ids_7d) if fecha_7d is not None else 0
-    nuevos_acum_15d = len(ids_hoy - ids_15d) if fecha_15d is not None else 0
-
-    st.markdown("**1. Tarjetas de Ingresos Nuevos y Cierres por Ventana Temporal**")
-    n1, n2, n3, n4, n5 = st.columns(5)
-    n1.metric(
-        "Nuevos Hoy vs. Ayer",
-        f"{nuevos_hoy:,}",
-        delta=f"{nuevos_hoy - nuevos_ayer:+d} vs. ingresos del corte previo" if f_ayer is not None else "Primer corte",
-        delta_color="inverse",
-    )
-    n2.metric(
-        "Ingresos de más vs. ~7d Háb.",
-        f"{nuevos_hoy - nuevos_7d_corte:+d}" if f_7 is not None else "N/A",
-        delta=f"Hoy: {nuevos_hoy} vs. {pd.Timestamp(fecha_7d).strftime('%d/%m')}: {nuevos_7d_corte}" if f_7 is not None else None,
-        delta_color="inverse",
-    )
-    n3.metric(
-        "Ingresos de más vs. ~15d Háb.",
-        f"{nuevos_hoy - nuevos_15d_corte:+d}" if f_15 is not None else "N/A",
-        delta=f"Hoy: {nuevos_hoy} vs. {pd.Timestamp(fecha_15d).strftime('%d/%m')}: {nuevos_15d_corte}" if f_15 is not None else None,
-        delta_color="inverse",
-    )
-    n4.metric(
-        "Nuevas Vivas vs. ~7d / ~15d",
-        f"{nuevos_acum_7d:,} / {nuevos_acum_15d:,}",
-        delta=f"Órdenes actuales ausentes hace {dias_hab_7d}d y {dias_hab_15d}d háb.",
-        delta_color="off",
-    )
-    n5.metric(
-        "Cerradas / Salientes Hoy",
-        f"{cerrados_hoy:,}",
-        delta=f"{cerrados_hoy - (int(f_ayer['Cerrados_Salientes']) if f_ayer is not None else 0):+d} vs. corte previo" if f_ayer is not None else None,
-        delta_color="normal",
-    )
-
-    st.markdown("**2. Comparativo de los 4 Estados (`Order Status`) en las 3 Ventanas**")
-    st_cols = st.columns(4)
-    estados_4 = [
-        ("Acknowledged", "Acknowledged", "inverse"),
-        ("Assigned", "Assigned", "inverse"),
-        ("Completed Repair", "Completed_Repair", "normal"),
-        ("Canceled", "Canceled", "inverse"),
-    ]
-    for col_ui, (titulo_st, col_df_st, d_color) in zip(st_cols, estados_4):
-        val_h = int(f_hoy[col_df_st]) if f_hoy is not None else 0
-        v_ay = int(f_ayer[col_df_st]) if f_ayer is not None else val_h
-        v_7 = int(f_7[col_df_st]) if f_7 is not None else val_h
-        v_15 = int(f_15[col_df_st]) if f_15 is not None else val_h
-        col_ui.metric(
-            titulo_st,
-            f"{val_h:,}",
-            delta=f"{val_h - v_ay:+d} (1d) | {val_h - v_7:+d} (~7d) | {val_h - v_15:+d} (~15d)",
-            delta_color=d_color,
-        )
 
     if not df_flujo.empty:
         fig_flujo = go.Figure()
         fig_flujo.add_trace(go.Bar(x=df_flujo["Fecha_Str"], y=df_flujo["Nuevos_Ingresos"], name="Nuevos Ingresos", marker_color="#2563eb"))
         fig_flujo.add_trace(go.Bar(x=df_flujo["Fecha_Str"], y=df_flujo["Cerrados_Salientes"], name="Cerradas / Salientes", marker_color="#16a34a"))
-        fig_flujo.add_trace(go.Scatter(x=df_flujo["Fecha_Str"], y=df_flujo["Total_Activas"], name="Backlog Total", mode="lines+markers", line=dict(color="#0f172a", width=3)))
+        fig_flujo.add_trace(go.Scatter(x=df_flujo["Fecha_Str"], y=df_flujo["Ack_Mas_Asg"], name="Activas (Ack + Assigned)", mode="lines+markers", line=dict(color="#0f172a", width=3)))
         fig_flujo.update_layout(
             barmode="group",
-            title="Flujo Diario: Nuevos Ingresos vs. Órdenes Cerradas y Backlog Total",
-            height=360,
+            title="Flujo Diario: Nuevos Ingresos vs. Órdenes Cerradas y Activas (Ack + Assigned)",
+            height=350,
             margin=dict(t=40, b=20),
         )
         st.plotly_chart(fig_flujo, use_container_width=True)
 
         st.dataframe(
             df_flujo[[
-                "Fecha_Str", "Total_Activas", "Nuevos_Ingresos", "Cerrados_Salientes",
-                "Acknowledged", "Assigned", "Completed_Repair", "Canceled", "Prom_Dias", "Criticas_15"
+                "Fecha_Str", "Total_Activas", "Ack_Mas_Asg", "Acknowledged", "Assigned",
+                "Comp_Mas_Canc", "Completed_Repair", "Canceled", "Nuevos_Ingresos", "Cerrados_Salientes",
+                "Prom_Dias", "Criticas_15"
             ]],
             use_container_width=True,
             hide_index=True,
         )
 
     if fecha_prev is not None:
-        ids_nuevos_hoy = ids_hoy - set(df_filtrado[df_filtrado["Fecha_Descarga"] == fecha_prev]["Order ID"].unique())
+        ids_hoy_todos = set(df_corte["Order ID"].unique())
+        ids_nuevos_hoy = ids_hoy_todos - set(df_filtrado[df_filtrado["Fecha_Descarga"] == fecha_prev]["Order ID"].unique())
         df_nuevos_corte = df_corte[df_corte["Order ID"].isin(ids_nuevos_hoy)].copy()
-        st.subheader(f"Detalle de Casos Nuevos Ingresados en {pd.Timestamp(fecha_sel).strftime('%d/%m/%Y')} ({len(df_nuevos_corte)} ODS)")
+        st.subheader(f"Detalle de Casos Nuevos Ingresados en {f_hoy_str} vs. {f_prev_str} ({len(df_nuevos_corte)} ODS)")
         if not df_nuevos_corte.empty:
             c_n1, c_n2 = st.columns(2)
             with c_n1:
@@ -1005,7 +1275,7 @@ with tab_traza:
             st.dataframe(hist[cols_h], use_container_width=True, hide_index=True)
 
 # ==============================================================================
-# TAB 7 (NUEVA): ESTANCAMIENTO POR USUARIO (`Changed by`) Y REGIÓN
+# TAB 7: ESTANCAMIENTO POR USUARIO (`Changed by`) Y REGIÓN
 # ==============================================================================
 with tab_estancados_usr:
     st.subheader("👤 Alertas de Estancamiento por Usuario (`Changed by`) y Región (> 4, > 5 y > 7 Días)")
@@ -1128,7 +1398,7 @@ with tab_estancados_usr:
     st.dataframe(df_est_usr_sel[cols_est_usr_show], use_container_width=True, hide_index=True)
 
 # ==============================================================================
-# TAB 8 (NUEVA): DIAGNÓSTICO AUTOMÁTICO Y RESUMEN DE ÓRDENES POR ANTIGÜEDAD
+# TAB 8: DIAGNÓSTICO AUTOMÁTICO Y RESUMEN DE ÓRDENES POR ANTIGÜEDAD
 # ==============================================================================
 with tab_diagnostico:
     st.subheader("📋 Diagnóstico Ejecutivo, Causas Raíz y Recomendaciones por Antigüedad")
@@ -1186,7 +1456,6 @@ with tab_diagnostico:
         top_reg_d = df_diag["Region_Nombre"].value_counts().head(3).to_dict()
         top_cat_d = df_diag["Category"].value_counts().head(3).to_dict()
 
-        # Tarjetas KPI del segmento filtrado
         dg1, dg2, dg3, dg4, dg5 = st.columns(5)
         dg1.metric(f"Órdenes ({filtro_antig})", f"{n_diag:,}", delta=f"{pct_backlog:.1f}% del corte", delta_color="off")
         dg2.metric("Promedio / Máximo Días", f"{prom_d_diag:.1f} d", delta=f"Máx: {max_d_diag} días", delta_color="inverse")
@@ -1194,7 +1463,6 @@ with tab_diagnostico:
         dg4.metric("Con Trámite RMA / Cambio", f"{rma_n:,}", delta=f"Sin stock en notas: {sin_inv_n}", delta_color="off")
         dg5.metric("Alerta Cliente / DP / SIC", f"{riesgo_cli_n:,}", delta="Prioridad contención", delta_color="inverse")
 
-        # Cuadro doble: Qué está pasando + Qué se recomienda realizar
         box_que_pasa, box_recomienda = st.columns(2)
 
         with box_que_pasa:
@@ -1245,7 +1513,6 @@ with tab_diagnostico:
                 "### 🛠️ ¿Qué se recomienda realizar?\n\n" + "\n\n".join(acciones)
             )
 
-        # Tabla resumen estructurada por cuello de botella
         st.markdown("**Resumen Agrupado por Subestado (`In Progress`) y Estado de Repuesto (`Parts 1 status`)**")
         res_cuellos = (
             df_diag.groupby(["In Progress", "Parts 1 status"], as_index=False)
@@ -1263,7 +1530,6 @@ with tab_diagnostico:
         res_cuellos["Prom_Dias"] = res_cuellos["Prom_Dias"].round(1)
         st.dataframe(res_cuellos, use_container_width=True, hide_index=True)
 
-        # Detalle completo abajo + descarga CSV
         df_diag_sorted = df_diag.sort_values(by="Process_Days_Valid", ascending=False)
         cols_diag_show = [
             c for c in [
