@@ -66,6 +66,21 @@ def buscar_corte_habil_cercano(fecha_actual: pd.Timestamp, fechas_ordenadas: lis
     return mejor_fecha, calcular_dias_habiles(mejor_fecha, fecha_actual)
 
 
+def es_completed_repair(serie: pd.Series) -> pd.Series:
+    """Detecta 'Completed Repair', 'Completed', 'Repair Completed', etc."""
+    return serie.fillna("").astype(str).str.lower().str.contains("complet", regex=False)
+
+
+def es_canceled(serie: pd.Series) -> pd.Series:
+    """Detecta 'Canceled' y 'Cancelled' (con una o dos L)."""
+    return serie.fillna("").astype(str).str.lower().str.contains("cancel", regex=False)
+
+
+def es_estado_cerrado(serie: pd.Series) -> pd.Series:
+    """Detecta órdenes en estado Completed Repair o Canceled/Cancelled."""
+    return es_completed_repair(serie) | es_canceled(serie)
+
+
 def preparar_dataframe(df_raw: pd.DataFrame) -> pd.DataFrame:
     df = df_raw.copy()
     df["Fecha_Descarga"] = pd.to_datetime(df["Fecha_Descarga"])
@@ -213,11 +228,10 @@ def calcular_metricas_flujo_cortes(df_in: pd.DataFrame, fechas_ord: list) -> pd.
             nuevos_ids = act_ids - prev_ids
             cerrados_ids = prev_ids - act_ids
 
-        vc_status = sub["Order Status"].value_counts().to_dict()
-        ack_c = int(vc_status.get("Acknowledged", 0))
-        asg_c = int(vc_status.get("Assigned", 0))
-        cmp_c = int(vc_status.get("Completed Repair", 0))
-        can_c = int(vc_status.get("Canceled", 0))
+        ack_c = int((sub["Order Status"].str.lower() == "acknowledged").sum())
+        asg_c = int((sub["Order Status"].str.lower() == "assigned").sum())
+        cmp_c = int(es_completed_repair(sub["Order Status"]).sum())
+        can_c = int(es_canceled(sub["Order Status"]).sum())
 
         filas.append({
             "Fecha": pd.Timestamp(f_act),
@@ -449,6 +463,10 @@ with tab_resumen:
     def contar_status(df_sub: pd.DataFrame, nombre_st: str) -> int:
         if df_sub.empty:
             return 0
+        if nombre_st.lower() == "completed repair":
+            return int(es_completed_repair(df_sub["Order Status"]).sum())
+        if nombre_st.lower() == "canceled":
+            return int(es_canceled(df_sub["Order Status"]).sum())
         return int((df_sub["Order Status"].str.lower() == nombre_st.lower()).sum())
 
     tot_act = len(df_corte)
@@ -688,14 +706,21 @@ with tab_nuevos:
     )
 
     ESTADOS_ACTIVOS = {"acknowledged", "assigned"}
-    ESTADOS_CERRADOS = {"completed repair", "canceled"}
 
     def analizar_ventana_estados(f_ref):
         if f_ref is None:
             return None
-        sub_r = df_filtrado[df_filtrado["Fecha_Descarga"] == f_ref]
-        act_r = sub_r[sub_r["Order Status"].str.lower().isin(ESTADOS_ACTIVOS)]
-        cer_r = sub_r[sub_r["Order Status"].str.lower().isin(ESTADOS_CERRADOS)]
+        sub_r = df_filtrado[df_filtrado["Fecha_Descarga"] == f_ref].copy()
+        mask_act_r = sub_r["Order Status"].str.lower().isin(ESTADOS_ACTIVOS)
+        mask_cer_r = es_estado_cerrado(sub_r["Order Status"])
+
+        act_r = sub_r[mask_act_r]
+        cer_r = sub_r[mask_cer_r]
+        no_cer_r = sub_r[~mask_cer_r]
+
+        # Mapa Order ID -> Order Status en esa fecha de referencia
+        mapa_estado_r = dict(zip(sub_r["Order ID"], sub_r["Order Status"]))
+
         return {
             "total": len(sub_r),
             "ids_todos": set(sub_r["Order ID"].unique()),
@@ -703,19 +728,24 @@ with tab_nuevos:
             "ids_act": set(act_r["Order ID"].unique()),
             "cer_count": len(cer_r),
             "ids_cer": set(cer_r["Order ID"].unique()),
+            "ids_no_cer": set(no_cer_r["Order ID"].unique()),
+            "mapa_estado": mapa_estado_r,
         }
 
     # Datos corte actual
-    df_act_hoy = df_corte[df_corte["Order Status"].str.lower().isin(ESTADOS_ACTIVOS)].copy()
-    df_cer_hoy = df_corte[df_corte["Order Status"].str.lower().isin(ESTADOS_CERRADOS)].copy()
+    mask_act_hoy = df_corte["Order Status"].str.lower().isin(ESTADOS_ACTIVOS)
+    mask_cer_hoy = es_estado_cerrado(df_corte["Order Status"])
+
+    df_act_hoy = df_corte[mask_act_hoy].copy()
+    df_cer_hoy = df_corte[mask_cer_hoy].copy()
 
     ack_hoy = int((df_corte["Order Status"].str.lower() == "acknowledged").sum())
     asg_hoy = int((df_corte["Order Status"].str.lower() == "assigned").sum())
     tot_act_hoy = len(df_act_hoy)
     ids_act_hoy = set(df_act_hoy["Order ID"].unique())
 
-    cmp_hoy = int((df_corte["Order Status"].str.lower() == "completed repair").sum())
-    can_hoy = int((df_corte["Order Status"].str.lower() == "canceled").sum())
+    cmp_hoy = int(es_completed_repair(df_corte["Order Status"]).sum())
+    can_hoy = int(es_canceled(df_corte["Order Status"]).sum())
     tot_cer_hoy = len(df_cer_hoy)
     ids_cer_hoy = set(df_cer_hoy["Order ID"].unique())
 
@@ -793,29 +823,74 @@ with tab_nuevos:
     # --------------------------------------------------------------------------
     # BLOQUE 2: TARJETAS DE COMPLETED REPAIR + CANCELED Y TRANSICIONES DE ESTADO
     # --------------------------------------------------------------------------
-    st.markdown("### 2. Cierres y Transiciones (`Completed Repair + Canceled` y Salidas de Backlog)")
+    st.markdown("### 2. Cierres y Transiciones (`Completed Repair + Canceled`)")
+
+    def evaluar_cruce_cierres(ventana_ref):
+        """Cruza las órdenes hoy en Completed Repair / Canceled contra la ventana anterior."""
+        if ventana_ref is None:
+            return None
+        mapa_est = ventana_ref["mapa_estado"]
+        pasaron_desde_otro = []
+        de_ack = 0
+        de_asg = 0
+        de_otro = 0
+        ya_cerradas = 0
+        nuevas_directas = 0
+
+        for oid in ids_cer_hoy:
+            if oid in mapa_est:
+                est_ant = str(mapa_est[oid]).strip()
+                est_ant_low = est_ant.lower()
+                if ("complet" in est_ant_low) or ("cancel" in est_ant_low):
+                    ya_cerradas += 1
+                else:
+                    pasaron_desde_otro.append(oid)
+                    if est_ant_low == "acknowledged":
+                        de_ack += 1
+                    elif est_ant_low == "assigned":
+                        de_asg += 1
+                    else:
+                        de_otro += 1
+            else:
+                nuevas_directas += 1
+
+        salieron_reporte = len(ventana_ref["ids_act"] - ids_act_hoy)
+        return {
+            "pasaron_total": len(pasaron_desde_otro),
+            "de_ack": de_ack,
+            "de_asg": de_asg,
+            "de_otro": de_otro,
+            "ya_cerradas": ya_cerradas,
+            "nuevas_directas": nuevas_directas,
+            "salieron_reporte": salieron_reporte,
+            "base_act": ventana_ref["act_count"],
+        }
+
+    tr_prev = evaluar_cruce_cierres(v_prev)
+    tr_7d = evaluar_cruce_cierres(v_7d)
+    tr_ini = evaluar_cruce_cierres(v_ini)
+
     c_cer1, c_cer2, c_cer3, c_cer4 = st.columns(4)
 
     with c_cer1:
         render_tarjeta_html(
             f"COMPLETED + CANCELED ({f_hoy_str})",
             f"{tot_cer_hoy:,} ODS",
-            f"Completed Repair: <b>{cmp_hoy:,}</b> | Canceled: <b>{can_hoy:,}</b>",
+            f"Completed Repair: <b>{cmp_hoy:,}</b> | Canceled: <b>{can_hoy:,}</b> ({fmt_pct_share(tot_cer_hoy, len(df_corte))} del corte)",
             "#0d9488",
             "#f0fdfa",
             "#115e59",
         )
 
     with c_cer2:
-        if v_prev is not None:
-            # Órdenes que estaban en Ack/Asg en corte anterior y pasaron a Completed/Canceled en este corte
-            pasaron_cer_prev = len(ids_cer_hoy & v_prev["ids_act"])
-            # Órdenes que estaban en Ack/Asg en corte anterior y salieron cerradas del reporte activo
-            salieron_cer_prev = len(v_prev["ids_act"] - ids_act_hoy)
+        if tr_prev is not None:
+            pct_tr_prev = fmt_pct_share(tr_prev["pasaron_total"], tr_prev["base_act"])
+            extra_otro = f" | Otro: <b>{tr_prev['de_otro']:,}</b>" if tr_prev["de_otro"] > 0 else ""
             render_tarjeta_html(
                 f"PASARON A COMP/CANC VS. ANTERIOR ({f_prev_str})",
-                f"{pasaron_cer_prev:,} en corte ({fmt_pct_share(pasaron_cer_prev, v_prev['act_count'])})",
-                f"Salieron cerradas del reporte activo: <b>{salieron_cer_prev:,} ODS ({fmt_pct_share(salieron_cer_prev, v_prev['act_count'])})</b>",
+                f"{tr_prev['pasaron_total']:,} ODS ({pct_tr_prev})",
+                f"Venían de Ack: <b>{tr_prev['de_ack']:,}</b> | Asg: <b>{tr_prev['de_asg']:,}</b>{extra_otro}<br>"
+                f"Directas: <b>{tr_prev['nuevas_directas']:,}</b> | Salieron del reporte: <b>{tr_prev['salieron_reporte']:,}</b>",
                 "#16a34a",
                 "#f0fdf4",
                 "#14532d",
@@ -824,13 +899,14 @@ with tab_nuevos:
             render_tarjeta_html("TRANSICIÓN VS. ANTERIOR", "Primer corte", "No hay fecha anterior disponible", "#64748b")
 
     with c_cer3:
-        if v_7d is not None:
-            pasaron_cer_7d = len(ids_cer_hoy & v_7d["ids_act"])
-            salieron_cer_7d = len(v_7d["ids_act"] - ids_act_hoy)
+        if tr_7d is not None:
+            pct_tr_7d = fmt_pct_share(tr_7d["pasaron_total"], tr_7d["base_act"])
+            extra_otro_7 = f" | Otro: <b>{tr_7d['de_otro']:,}</b>" if tr_7d["de_otro"] > 0 else ""
             render_tarjeta_html(
                 f"PASARON A COMP/CANC VS. ~7 DÍAS ({f_7d_str})",
-                f"{pasaron_cer_7d:,} en corte ({fmt_pct_share(pasaron_cer_7d, v_7d['act_count'])})",
-                f"De {v_7d['act_count']:,} activas en {f_7d_str}, cerraron/salieron: <b>{salieron_cer_7d:,} ({fmt_pct_share(salieron_cer_7d, v_7d['act_count'])})</b>",
+                f"{tr_7d['pasaron_total']:,} ODS ({pct_tr_7d})",
+                f"Venían de Ack: <b>{tr_7d['de_ack']:,}</b> | Asg: <b>{tr_7d['de_asg']:,}</b>{extra_otro_7}<br>"
+                f"Directas: <b>{tr_7d['nuevas_directas']:,}</b> | Salieron del reporte: <b>{tr_7d['salieron_reporte']:,}</b>",
                 "#16a34a",
                 "#f0fdf4",
                 "#14532d",
@@ -839,19 +915,36 @@ with tab_nuevos:
             render_tarjeta_html("TRANSICIÓN VS. ~7 DÍAS", "N/A", "No hay corte previo a 7 días", "#64748b")
 
     with c_cer4:
-        if v_ini is not None:
-            pasaron_cer_ini = len(ids_cer_hoy & v_ini["ids_act"])
-            salieron_cer_ini = len(v_ini["ids_act"] - ids_act_hoy)
+        if tr_ini is not None:
+            pct_tr_ini = fmt_pct_share(tr_ini["pasaron_total"], tr_ini["base_act"])
+            extra_otro_i = f" | Otro: <b>{tr_ini['de_otro']:,}</b>" if tr_ini["de_otro"] > 0 else ""
             render_tarjeta_html(
                 f"PASARON A COMP/CANC VS. INICIAL ({f_ini_str})",
-                f"{pasaron_cer_ini:,} en corte ({fmt_pct_share(pasaron_cer_ini, v_ini['act_count'])})",
-                f"De {v_ini['act_count']:,} activas en {f_ini_str}, cerraron/salieron: <b>{salieron_cer_ini:,} ({fmt_pct_share(salieron_cer_ini, v_ini['act_count'])})</b>",
+                f"{tr_ini['pasaron_total']:,} ODS ({pct_tr_ini})",
+                f"Venían de Ack: <b>{tr_ini['de_ack']:,}</b> | Asg: <b>{tr_ini['de_asg']:,}</b>{extra_otro_i}<br>"
+                f"Directas: <b>{tr_ini['nuevas_directas']:,}</b> | Salieron del reporte: <b>{tr_ini['salieron_reporte']:,}</b>",
                 "#16a34a",
                 "#f0fdf4",
                 "#14532d",
             )
         else:
             render_tarjeta_html("TRANSICIÓN VS. INICIAL", "N/A", "Estás visualizando el corte inicial", "#64748b")
+
+    if not df_cer_hoy.empty:
+        with st.expander(f"🔎 Ver detalle de las {tot_cer_hoy:,} órdenes en `Completed Repair / Canceled` en {f_hoy_str} y su estado previo"):
+            det_cer = df_cer_hoy[[
+                c for c in [
+                    "Order ID", "Order Status", "In Progress", "Region_Nombre", "Tienda_Nombre",
+                    "Service Provider", "Changed by", "Category", "Model Number", "Process_Days_Valid"
+                ] if c in df_cer_hoy.columns
+            ]].copy()
+            if v_prev is not None:
+                det_cer[f"Estado en {f_prev_str}"] = det_cer["Order ID"].map(v_prev["mapa_estado"]).fillna("No existía en corte")
+            if v_7d is not None:
+                det_cer[f"Estado en {f_7d_str}"] = det_cer["Order ID"].map(v_7d["mapa_estado"]).fillna("No existía en corte")
+            if v_ini is not None:
+                det_cer[f"Estado en {f_ini_str}"] = det_cer["Order ID"].map(v_ini["mapa_estado"]).fillna("No existía en corte")
+            st.dataframe(det_cer, use_container_width=True, hide_index=True)
 
     # --------------------------------------------------------------------------
     # BLOQUE 3: TARJETAS DE ALERTA POR CAMBIO / MIGRACIÓN ENTRE RANGOS DE DÍAS
