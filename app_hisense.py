@@ -95,7 +95,7 @@ def preparar_dataframe(df_raw: pd.DataFrame) -> pd.DataFrame:
     df["Es_Error_300"] = df["Process_Days_Raw"] > 300
     df["Process_Days_Valid"] = np.where(df["Es_Error_300"], np.nan, df["Process_Days_Raw"])
 
-    # 4. Estandarizar textos clave
+    # 4. Estandarizar textos clave (incluyendo Changed by)
     defaults = {
         "In Progress": "Sin subestado",
         "Order Status": "Sin estatus",
@@ -106,6 +106,8 @@ def preparar_dataframe(df_raw: pd.DataFrame) -> pd.DataFrame:
         "Parts 1 status": "Sin repuesto",
         "Suburb": "Sin ciudad",
         "END USER NAME": "Sin cliente",
+        "Changed by": "Sin usuario",
+        "Changed on": "",
         "Notes": "",
     }
     for col, val_def in defaults.items():
@@ -129,22 +131,6 @@ def cargar_datos() -> pd.DataFrame:
         return pd.DataFrame()
     raw = pd.read_parquet(RUTA_PARQUET)
     return preparar_dataframe(raw)
-
-
-def clasificar_severidad_dias(dias):
-    if pd.isna(dias):
-        return "Sin fecha base (>300d)"
-    if dias <= 4:
-        return "1. <= 4 días (Óptimo)"
-    if dias < 7:
-        return "2. 5 a 6 días (Seguimiento)"
-    if dias < 15:
-        return "3. 7 a 14 días (Alerta)"
-    if dias < 20:
-        return "4. 15 a 19 días (Crítico)"
-    if dias < 30:
-        return "5. 20 a 29 días (Muy Crítico)"
-    return "6. >= 30 días (Extremo)"
 
 
 def render_tarjeta_html(titulo: str, valor: str, subtitulo: str, borde_color: str, fondo_badge: str = "#f8fafc", texto_color: str = "#0f172a"):
@@ -201,6 +187,46 @@ def calcular_metricas_flujo_cortes(df_in: pd.DataFrame, fechas_ord: list) -> pd.
     return pd.DataFrame(filas)
 
 
+def calcular_estancamiento_vigente(df_in: pd.DataFrame, fecha_corte_sel, exigir_nota_igual: bool) -> pd.DataFrame:
+    """Calcula rachas consecutivas sin cambio de estado (y opcionalmente sin cambio de nota)."""
+    df_ord = df_in.sort_values(["Order ID", "Fecha_Descarga"]).copy()
+    if exigir_nota_igual:
+        df_ord["Clave_Estado"] = df_ord["In Progress"] + "||" + df_ord["Notes"]
+    else:
+        df_ord["Clave_Estado"] = df_ord["In Progress"]
+
+    df_ord["Cambio_Estado"] = (
+        df_ord["Clave_Estado"] != df_ord.groupby("Order ID")["Clave_Estado"].shift(1)
+    ).astype(int)
+    df_ord["Grupo_Racha"] = df_ord.groupby("Order ID")["Cambio_Estado"].cumsum()
+
+    rachas = (
+        df_ord.groupby(["Order ID", "Grupo_Racha"], as_index=False)
+        .agg(
+            Fecha_Inicio=("Fecha_Descarga", "min"),
+            Fecha_Ultimo=("Fecha_Descarga", "max"),
+            Cortes_Iguales=("Fecha_Descarga", "count"),
+            Estado_In_Progress=("In Progress", "last"),
+            Order_Status=("Order Status", "last"),
+            Service_Type=("Service type", "last"),
+            Region=("Region_Nombre", "last"),
+            Tienda=("Tienda_Nombre", "last"),
+            Centro=("Service Provider", "last"),
+            Changed_By=("Changed by", "last"),
+            Categoria=("Category", "last"),
+            Modelo=("Model Number", "last"),
+            Cliente=("END USER NAME", "last"),
+            Process_Days=("Process_Days_Valid", "last"),
+            Ultima_Nota=("Notes", "last"),
+        )
+    )
+
+    vigentes = rachas[rachas["Fecha_Ultimo"] == fecha_corte_sel].copy()
+    vigentes["Dias_Sin_Cambio"] = (vigentes["Fecha_Ultimo"] - vigentes["Fecha_Inicio"]).dt.days
+    vigentes["Desde"] = vigentes["Fecha_Inicio"].dt.strftime("%d/%m/%Y")
+    return vigentes
+
+
 # ==============================================================================
 # CARGA DE DATOS
 # ==============================================================================
@@ -222,6 +248,9 @@ fecha_sel = st.sidebar.selectbox(
     format_func=lambda x: pd.Timestamp(x).strftime("%d/%m/%Y"),
 )
 
+usuarios_disp = sorted(df["Changed by"].unique())
+usuarios_sel = st.sidebar.multiselect("👤 Usuario (Changed by)", options=usuarios_disp, default=[])
+
 regiones_disp = sorted(df["Region_Nombre"].unique())
 regiones_sel = st.sidebar.multiselect("🗺️ Región (Columna BY)", options=regiones_disp, default=[])
 
@@ -242,6 +271,8 @@ modelos_sel = st.sidebar.multiselect("🏷️ Modelo / Referencia", options=mode
 
 # Aplicar filtros estructurales de barra lateral
 df_base = df.copy()
+if usuarios_sel:
+    df_base = df_base[df_base["Changed by"].isin(usuarios_sel)]
 if regiones_sel:
     df_base = df_base[df_base["Region_Nombre"].isin(regiones_sel)]
 if cadenas_sel:
@@ -334,22 +365,32 @@ df_corte = df_filtrado[df_filtrado["Fecha_Descarga"] == fecha_sel].copy()
 df_comp = df_filtrado[df_filtrado["Fecha_Descarga"] == fecha_comp].copy() if fecha_comp is not None else pd.DataFrame(columns=df_filtrado.columns)
 
 # ==============================================================================
-# PESTAÑAS PRINCIPALES
+# PESTAÑAS PRINCIPALES (6 EXISTENTES + 2 NUEVAS)
 # ==============================================================================
-tab_resumen, tab_nuevos, tab_tiendas, tab_regiones, tab_estancados, tab_traza = st.tabs([
+(
+    tab_resumen,
+    tab_nuevos,
+    tab_tiendas,
+    tab_regiones,
+    tab_estancados,
+    tab_traza,
+    tab_estancados_usr,
+    tab_diagnostico,
+) = st.tabs([
     "🏠 Resumen Ejecutivo y Alertas",
     "📥 Nuevos Ingresos y Cierres (1d / 7d / 15d)",
     "🏪 Análisis por Tienda / Retail",
     "🗺️ Análisis por Región (BY)",
     "⏳ Estancamiento (>4, >5, >7 días)",
     "🔎 Trazabilidad por Orden",
+    "👤 Estancamiento por Usuario (Changed by)",
+    "📋 Diagnóstico y Resumen de Órdenes",
 ])
 
 # ==============================================================================
 # TAB 1: RESUMEN EJECUTIVO, ORDER STATUS, IN PROGRESS, ANTIGÜEDAD Y SERVICE TYPE
 # ==============================================================================
 with tab_resumen:
-    # 1. TARJETAS DE ORDER STATUS (LAS 4 CATEGORÍAS + TOTAL + PROMEDIO DÍAS VÁLIDOS)
     st.subheader(f"1. Estado General de Órdenes (`Order Status`) — {etiqueta_comp}")
 
     def contar_status(df_sub: pd.DataFrame, nombre_st: str) -> int:
@@ -413,7 +454,6 @@ with tab_resumen:
             f"ℹ️ Nota de calidad de dato: Se excluyeron **{errores_300_act}** registro(s) con `Process Days > 300` (valor atípico SAP 739962) del cálculo del promedio de días."
         )
 
-    # 2. TARJETAS DE ANTIGÜEDAD ESCALONADA (<=4, >=5, >=7, >=15, >=20, >=30 DÍAS)
     st.subheader("2. Semáforo de Antigüedad (`Process Days` válidos <= 300d)")
     dias_v = df_corte["Process_Days_Valid"]
     dias_v_comp = df_comp["Process_Days_Valid"] if not df_comp.empty else pd.Series(dtype=float)
@@ -439,7 +479,6 @@ with tab_resumen:
                 sub = f"{pct:.1f}% del total"
             render_tarjeta_html(tit, f"{val_act:,}", sub, b_col, f_col, t_col)
 
-    # 3. TARJETAS DE DISTRIBUCIÓN POR IN PROGRESS
     st.subheader("3. Distribución por Subestado (`In Progress`)")
     ip_counts = df_corte["In Progress"].value_counts()
     ip_comp_counts = df_comp["In Progress"].value_counts() if not df_comp.empty else pd.Series(dtype=int)
@@ -452,12 +491,10 @@ with tab_resumen:
             diff_ip = f"{cnt_ip - prev_ip:+d} vs. ref." if prev_ip is not None else f"{cnt_ip / max(tot_act, 1) * 100:.1f}%"
             col_ui.metric(ip_name, f"{cnt_ip:,}", delta=diff_ip, delta_color="off")
 
-    # 4. RESUMEN EJECUTIVO: AVANCES, OPORTUNIDADES Y RIESGOS
     st.subheader("4. Síntesis Gerencial: Avances, Oportunidades y Riesgos")
     ids_act_set = set(df_corte["Order ID"].unique())
     ids_prev_set = set(df_comp["Order ID"].unique()) if not df_comp.empty else set()
     cerradas_entre_cortes = len(ids_prev_set - ids_act_set) if not df_comp.empty else 0
-    nuevas_entre_cortes = len(ids_act_set - ids_prev_set) if not df_comp.empty else 0
 
     top_reg_crit = (
         df_corte[df_corte["Process_Days_Valid"] >= 15]["Region_Nombre"].value_counts().head(2).to_dict()
@@ -492,7 +529,6 @@ with tab_resumen:
             f"- Tiendas / Modelos críticos: **{top_tda_crit if top_tda_crit else 'Sin casos'}** | **{top_mod_crit if top_mod_crit else 'Sin casos'}**."
         )
 
-    # 5. ANÁLISIS DE SERVICE TYPE, CATEGORÍAS Y MODELOS
     st.subheader("5. Análisis por `Service Type`, Categorías y Modelos")
     col_st, col_cat = st.columns(2)
 
@@ -602,12 +638,10 @@ with tab_nuevos:
     nuevos_hoy = int(f_hoy["Nuevos_Ingresos"]) if f_hoy is not None else 0
     cerrados_hoy = int(f_hoy["Cerrados_Salientes"]) if f_hoy is not None else 0
 
-    # Calcular ingresos acumulados y diferencia de nuevos vs 7d y 15d hábiles
     nuevos_ayer = int(f_ayer["Nuevos_Ingresos"]) if f_ayer is not None else 0
     nuevos_7d_corte = int(f_7["Nuevos_Ingresos"]) if f_7 is not None else 0
     nuevos_15d_corte = int(f_15["Nuevos_Ingresos"]) if f_15 is not None else 0
 
-    # También órdenes nuevas en el corte actual que no existían hace ~7d y ~15d hábiles
     ids_hoy = set(df_corte["Order ID"].unique())
     ids_7d = set(df_filtrado[df_filtrado["Fecha_Descarga"] == fecha_7d]["Order ID"].unique()) if fecha_7d is not None else set()
     ids_15d = set(df_filtrado[df_filtrado["Fecha_Descarga"] == fecha_15d]["Order ID"].unique()) if fecha_15d is not None else set()
@@ -668,7 +702,6 @@ with tab_nuevos:
             delta_color=d_color,
         )
 
-    # Gráfico de evolución diaria
     if not df_flujo.empty:
         fig_flujo = go.Figure()
         fig_flujo.add_trace(go.Bar(x=df_flujo["Fecha_Str"], y=df_flujo["Nuevos_Ingresos"], name="Nuevos Ingresos", marker_color="#2563eb"))
@@ -691,7 +724,6 @@ with tab_nuevos:
             hide_index=True,
         )
 
-    # Detalle de casos nuevos ingresados en el corte seleccionado
     if fecha_prev is not None:
         ids_nuevos_hoy = ids_hoy - set(df_filtrado[df_filtrado["Fecha_Descarga"] == fecha_prev]["Order ID"].unique())
         df_nuevos_corte = df_corte[df_corte["Order ID"].isin(ids_nuevos_hoy)].copy()
@@ -711,7 +743,7 @@ with tab_nuevos:
 
             cols_n_show = [
                 c for c in [
-                    "Order ID", "Region_Nombre", "Tienda_Nombre", "Service Provider",
+                    "Order ID", "Region_Nombre", "Tienda_Nombre", "Service Provider", "Changed by",
                     "Service type", "Category", "Model Number", "Order Status", "In Progress", "Process_Days_Valid"
                 ] if c in df_nuevos_corte.columns
             ]
@@ -803,7 +835,7 @@ with tab_tiendas:
     df_crit_tda = df_corte[df_corte["Process_Days_Valid"] >= 15].sort_values("Process_Days_Valid", ascending=False)
     cols_tda_crit = [
         c for c in [
-            nivel_tienda, "Region_Nombre", "Service Provider", "Order ID", "Service type",
+            nivel_tienda, "Region_Nombre", "Service Provider", "Changed by", "Order ID", "Service type",
             "Category", "Model Number", "In Progress", "Process_Days_Valid", "Notes"
         ] if c in df_crit_tda.columns
     ]
@@ -896,47 +928,16 @@ with tab_estancados:
             index=0,
             format_func=lambda d: f"Más de {d} días sin cambio (> {d}d)",
             horizontal=True,
+            key="radio_est_reg",
         )
     with c_est_opt2:
         exigir_nota_igual = st.checkbox(
             "Exigir también que la nota (`Notes`) no haya cambiado entre cortes",
             value=False,
+            key="chk_est_reg",
         )
 
-    df_ord = df_filtrado.sort_values(["Order ID", "Fecha_Descarga"]).copy()
-    if exigir_nota_igual:
-        df_ord["Clave_Estado"] = df_ord["In Progress"] + "||" + df_ord["Notes"]
-    else:
-        df_ord["Clave_Estado"] = df_ord["In Progress"]
-
-    df_ord["Cambio_Estado"] = (
-        df_ord["Clave_Estado"] != df_ord.groupby("Order ID")["Clave_Estado"].shift(1)
-    ).astype(int)
-    df_ord["Grupo_Racha"] = df_ord.groupby("Order ID")["Cambio_Estado"].cumsum()
-
-    rachas = (
-        df_ord.groupby(["Order ID", "Grupo_Racha"], as_index=False)
-        .agg(
-            Fecha_Inicio=("Fecha_Descarga", "min"),
-            Fecha_Ultimo=("Fecha_Descarga", "max"),
-            Cortes_Iguales=("Fecha_Descarga", "count"),
-            Estado_In_Progress=("In Progress", "last"),
-            Order_Status=("Order Status", "last"),
-            Service_Type=("Service type", "last"),
-            Region=("Region_Nombre", "last"),
-            Tienda=("Tienda_Nombre", "last"),
-            Centro=("Service Provider", "last"),
-            Categoria=("Category", "last"),
-            Modelo=("Model Number", "last"),
-            Cliente=("END USER NAME", "last"),
-            Process_Days=("Process_Days_Valid", "last"),
-            Ultima_Nota=("Notes", "last"),
-        )
-    )
-
-    vigentes_est = rachas[rachas["Fecha_Ultimo"] == fecha_sel].copy()
-    vigentes_est["Dias_Sin_Cambio"] = (vigentes_est["Fecha_Ultimo"] - vigentes_est["Fecha_Inicio"]).dt.days
-    vigentes_est["Desde"] = vigentes_est["Fecha_Inicio"].dt.strftime("%d/%m/%Y")
+    vigentes_est = calcular_estancamiento_vigente(df_filtrado, fecha_sel, exigir_nota_igual)
 
     q_mas_4 = int((vigentes_est["Dias_Sin_Cambio"] > 4).sum())
     q_mas_5 = int((vigentes_est["Dias_Sin_Cambio"] > 5).sum())
@@ -969,7 +970,7 @@ with tab_estancados:
 
     st.markdown(f"**Listado Detallado de Órdenes Quietas (> {umbral_quieto} días sin cambio): {len(df_est_sel)} casos**")
     cols_est_show = [
-        "Region", "Tienda", "Centro", "Order ID", "Service_Type", "Categoria", "Modelo",
+        "Region", "Tienda", "Centro", "Changed_By", "Order ID", "Service_Type", "Categoria", "Modelo",
         "Estado_In_Progress", "Desde", "Dias_Sin_Cambio", "Cortes_Iguales", "Process_Days", "Ultima_Nota"
     ]
     st.dataframe(df_est_sel[cols_est_show], use_container_width=True, hide_index=True)
@@ -979,7 +980,7 @@ with tab_estancados:
 # ==============================================================================
 with tab_traza:
     st.subheader("🔎 Trazabilidad Descarga por Descarga")
-    criterio = st.text_input("Buscar por Order ID, Cliente, Modelo o Centro de Servicio:")
+    criterio = st.text_input("Buscar por Order ID, Cliente, Modelo, Usuario o Centro de Servicio:")
     if criterio.strip():
         q = criterio.strip()
         mask = (
@@ -987,6 +988,7 @@ with tab_traza:
             | df["END USER NAME"].str.contains(q, case=False, na=False)
             | df["Model Number"].str.contains(q, case=False, na=False)
             | df["Service Provider"].str.contains(q, case=False, na=False)
+            | df["Changed by"].str.contains(q, case=False, na=False)
         )
         hist = df[mask].sort_values(["Order ID", "Fecha_Descarga"]).copy()
         if hist.empty:
@@ -996,8 +998,291 @@ with tab_traza:
             cols_h = [
                 c for c in [
                     "Fecha_Descarga", "Order ID", "Region_Nombre", "Tienda_Nombre",
-                    "Service Provider", "Service type", "Order Status", "In Progress",
+                    "Service Provider", "Changed by", "Service type", "Order Status", "In Progress",
                     "Parts 1 status", "Process_Days_Raw", "Category", "Model Number", "END USER NAME", "Notes"
                 ] if c in hist.columns
             ]
             st.dataframe(hist[cols_h], use_container_width=True, hide_index=True)
+
+# ==============================================================================
+# TAB 7 (NUEVA): ESTANCAMIENTO POR USUARIO (`Changed by`) Y REGIÓN
+# ==============================================================================
+with tab_estancados_usr:
+    st.subheader("👤 Alertas de Estancamiento por Usuario (`Changed by`) y Región (> 4, > 5 y > 7 Días)")
+
+    c_usr_opt1, c_usr_opt2 = st.columns([1.2, 1.8])
+    with c_usr_opt1:
+        umbral_quieto_usr = st.radio(
+            "Filtrar tabla por días calendario sin cambio:",
+            options=[4, 5, 7],
+            index=0,
+            format_func=lambda d: f"Más de {d} días sin cambio (> {d}d)",
+            horizontal=True,
+            key="radio_est_usr",
+        )
+    with c_usr_opt2:
+        exigir_nota_igual_usr = st.checkbox(
+            "Exigir también que la nota (`Notes`) no haya cambiado entre cortes",
+            value=False,
+            key="chk_est_usr",
+        )
+
+    vigentes_usr = calcular_estancamiento_vigente(df_filtrado, fecha_sel, exigir_nota_igual_usr)
+
+    qu_mas_4 = int((vigentes_usr["Dias_Sin_Cambio"] > 4).sum())
+    qu_mas_5 = int((vigentes_usr["Dias_Sin_Cambio"] > 5).sum())
+    qu_mas_7 = int((vigentes_usr["Dias_Sin_Cambio"] > 7).sum())
+
+    eu1, eu2, eu3 = st.columns(3)
+    with eu1:
+        render_tarjeta_html("QUIETOS > 4 DÍAS SIN CAMBIO", f"{qu_mas_4:,} ODS", "Sin avance de estado en > 4 días calendario", "#d97706", "#fffbeb", "#78350f")
+    with eu2:
+        render_tarjeta_html("QUIETOS > 5 DÍAS SIN CAMBIO", f"{qu_mas_5:,} ODS", "Sin avance de estado en > 5 días calendario", "#ea580c", "#fff7ed", "#7c2d12")
+    with eu3:
+        render_tarjeta_html("QUIETOS > 7 DÍAS SIN CAMBIO", f"{qu_mas_7:,} ODS", "Estancamiento crítico (> 1 semana sin cambio)", "#dc2626", "#fef2f2", "#7f1d1d")
+
+    df_est_usr_sel = vigentes_usr[vigentes_usr["Dias_Sin_Cambio"] > umbral_quieto_usr].sort_values(
+        by=["Dias_Sin_Cambio", "Process_Days"], ascending=[False, False]
+    )
+
+    if not df_est_usr_sel.empty:
+        cu1, cu2, cu3 = st.columns(3)
+        with cu1:
+            est_usr_g = (
+                df_est_usr_sel.groupby("Changed_By", as_index=False)
+                .agg(Ordenes=("Order ID", "count"))
+                .sort_values("Ordenes", ascending=False)
+                .head(10)
+            )
+            fig_eusr = px.bar(
+                est_usr_g,
+                x="Ordenes",
+                y="Changed_By",
+                orientation="h",
+                text="Ordenes",
+                title=f"Top 10 Usuarios (Changed by) Quietos (> {umbral_quieto_usr}d)",
+                color_discrete_sequence=["#7c3aed"],
+            )
+            fig_eusr.update_layout(height=320, yaxis={"categoryorder": "total ascending"}, margin=dict(t=35, b=10))
+            st.plotly_chart(fig_eusr, use_container_width=True)
+
+        with cu2:
+            est_ip_u = (
+                df_est_usr_sel.groupby("Estado_In_Progress", as_index=False)
+                .agg(Ordenes=("Order ID", "count"))
+                .sort_values("Ordenes", ascending=False)
+            )
+            fig_eipu = px.bar(
+                est_ip_u,
+                x="Ordenes",
+                y="Estado_In_Progress",
+                orientation="h",
+                text="Ordenes",
+                title=f"Estancadas (> {umbral_quieto_usr}d) por In Progress",
+                color_discrete_sequence=["#dc2626"],
+            )
+            fig_eipu.update_layout(height=320, yaxis={"categoryorder": "total ascending"}, margin=dict(t=35, b=10))
+            st.plotly_chart(fig_eipu, use_container_width=True)
+
+        with cu3:
+            est_reg_u = (
+                df_est_usr_sel.groupby("Region", as_index=False)
+                .agg(Ordenes=("Order ID", "count"))
+                .sort_values("Ordenes", ascending=False)
+                .head(10)
+            )
+            fig_eregu = px.bar(
+                est_reg_u,
+                x="Ordenes",
+                y="Region",
+                orientation="h",
+                text="Ordenes",
+                title=f"Top 10 Regiones Quietos (> {umbral_quieto_usr}d)",
+                color_discrete_sequence=["#ea580c"],
+            )
+            fig_eregu.update_layout(height=320, yaxis={"categoryorder": "total ascending"}, margin=dict(t=35, b=10))
+            st.plotly_chart(fig_eregu, use_container_width=True)
+
+        st.markdown(f"**Resumen Agrupado por Usuario (`Changed by`) — Casos Quietos > {umbral_quieto_usr} Días**")
+        res_usr_est = (
+            df_est_usr_sel.groupby("Changed_By", as_index=False)
+            .agg(
+                Casos_Quietos=("Order ID", "count"),
+                Prom_Dias_Sin_Cambio=("Dias_Sin_Cambio", "mean"),
+                Max_Dias_Sin_Cambio=("Dias_Sin_Cambio", "max"),
+                Prom_Process_Days=("Process_Days", "mean"),
+                Subestado_Principal=("Estado_In_Progress", lambda s: s.value_counts().index[0]),
+                Region_Principal=("Region", lambda s: s.value_counts().index[0]),
+            )
+            .sort_values("Casos_Quietos", ascending=False)
+        )
+        res_usr_est["Prom_Dias_Sin_Cambio"] = res_usr_est["Prom_Dias_Sin_Cambio"].round(1)
+        res_usr_est["Prom_Process_Days"] = res_usr_est["Prom_Process_Days"].round(1)
+        st.dataframe(res_usr_est, use_container_width=True, hide_index=True)
+
+    st.markdown(f"**Listado Detallado de Órdenes Quietas por Usuario (> {umbral_quieto_usr} días sin cambio): {len(df_est_usr_sel)} casos**")
+    cols_est_usr_show = [
+        "Changed_By", "Region", "Tienda", "Centro", "Order ID", "Service_Type", "Categoria", "Modelo",
+        "Estado_In_Progress", "Desde", "Dias_Sin_Cambio", "Cortes_Iguales", "Process_Days", "Ultima_Nota"
+    ]
+    st.dataframe(df_est_usr_sel[cols_est_usr_show], use_container_width=True, hide_index=True)
+
+# ==============================================================================
+# TAB 8 (NUEVA): DIAGNÓSTICO AUTOMÁTICO Y RESUMEN DE ÓRDENES POR ANTIGÜEDAD
+# ==============================================================================
+with tab_diagnostico:
+    st.subheader("📋 Diagnóstico Ejecutivo, Causas Raíz y Recomendaciones por Antigüedad")
+
+    d_col1, d_col2 = st.columns([2.2, 1.0])
+    with d_col1:
+        filtro_antig = st.radio(
+            "Selecciona el rango de días (`Process Days` válidos <= 300d) a analizar:",
+            options=["Todas", "> 4 días", "> 7 días", "> 15 días", "> 20 días", "> 30 días"],
+            index=3,
+            horizontal=True,
+            key="radio_diag_antig",
+        )
+    with d_col2:
+        solo_con_rep_open = st.checkbox("Filtrar solo con `Parts 1 status = Open`", value=False, key="chk_diag_parts")
+
+    df_diag = df_corte.copy()
+    if filtro_antig == "> 4 días":
+        df_diag = df_diag[df_diag["Process_Days_Valid"] > 4].copy()
+    elif filtro_antig == "> 7 días":
+        df_diag = df_diag[df_diag["Process_Days_Valid"] > 7].copy()
+    elif filtro_antig == "> 15 días":
+        df_diag = df_diag[df_diag["Process_Days_Valid"] > 15].copy()
+    elif filtro_antig == "> 20 días":
+        df_diag = df_diag[df_diag["Process_Days_Valid"] > 20].copy()
+    elif filtro_antig == "> 30 días":
+        df_diag = df_diag[df_diag["Process_Days_Valid"] > 30].copy()
+
+    if solo_con_rep_open:
+        df_diag = df_diag[df_diag["Parts 1 status"].str.lower() == "open"].copy()
+
+    if df_diag.empty:
+        st.success(f"No hay órdenes activas que cumplan con el filtro **{filtro_antig}** bajo los criterios seleccionados.")
+    else:
+        n_diag = len(df_diag)
+        pct_backlog = (n_diag / max(len(df_corte), 1)) * 100
+        prom_d_diag = float(df_diag["Process_Days_Valid"].mean()) if df_diag["Process_Days_Valid"].notna().any() else 0.0
+        max_d_diag = int(df_diag["Process_Days_Valid"].max()) if df_diag["Process_Days_Valid"].notna().any() else 0
+
+        rep_open_n = int((df_diag["Parts 1 status"].str.lower() == "open").sum())
+        asg_n = int((df_diag["Order Status"].str.lower() == "assigned").sum())
+
+        notas_low = df_diag["Notes"].fillna("").str.lower()
+        sin_inv_n = int(notas_low.str.contains("no disponible en inventario|espera de que llegue|pendiente pedido|demora en despacho", regex=True).sum())
+        rma_n = int(notas_low.str.contains("rma|carta cambio|autoriza cambio|cambio del producto|devolución", regex=True).sum())
+        reparado_pend_n = int(notas_low.str.contains("producto reparado|cargar las evidencias|cierre de la ods", regex=True).sum())
+        mask_riesgo_cli = notas_low.str.contains("molest|enojad|pondra dp|derecho de petici|sic|no tiene cobertura", regex=True)
+        riesgo_cli_n = int(mask_riesgo_cli.sum())
+        ids_riesgo_cli = df_diag.loc[mask_riesgo_cli, "Order ID"].head(8).tolist()
+        ids_rep_pend = df_diag.loc[notas_low.str.contains("producto reparado|cargar las evidencias|cierre de la ods", regex=True), "Order ID"].head(8).tolist()
+
+        top_ip_d = df_diag["In Progress"].value_counts().head(3).to_dict()
+        top_usr_d = df_diag["Changed by"].value_counts().head(3).to_dict()
+        top_csa_d = df_diag["Service Provider"].value_counts().head(3).to_dict()
+        top_reg_d = df_diag["Region_Nombre"].value_counts().head(3).to_dict()
+        top_cat_d = df_diag["Category"].value_counts().head(3).to_dict()
+
+        # Tarjetas KPI del segmento filtrado
+        dg1, dg2, dg3, dg4, dg5 = st.columns(5)
+        dg1.metric(f"Órdenes ({filtro_antig})", f"{n_diag:,}", delta=f"{pct_backlog:.1f}% del corte", delta_color="off")
+        dg2.metric("Promedio / Máximo Días", f"{prom_d_diag:.1f} d", delta=f"Máx: {max_d_diag} días", delta_color="inverse")
+        dg3.metric("Repuestos Open", f"{rep_open_n:,}", delta=f"{rep_open_n / max(n_diag, 1) * 100:.1f}% del grupo", delta_color="inverse")
+        dg4.metric("Con Trámite RMA / Cambio", f"{rma_n:,}", delta=f"Sin stock en notas: {sin_inv_n}", delta_color="off")
+        dg5.metric("Alerta Cliente / DP / SIC", f"{riesgo_cli_n:,}", delta="Prioridad contención", delta_color="inverse")
+
+        # Cuadro doble: Qué está pasando + Qué se recomienda realizar
+        box_que_pasa, box_recomienda = st.columns(2)
+
+        with box_que_pasa:
+            st.warning(
+                f"### 🔍 ¿Qué está pasando en estas {n_diag:,} órdenes ({filtro_antig})?\n\n"
+                f"1. **Cuellos de botella operativos (`In Progress`):** Los subestados que más concentran demora son **{top_ip_d}**.\n"
+                f"2. **Dependencia de repuestos:** **{rep_open_n:,}** casos (**{rep_open_n / max(n_diag, 1) * 100:.1f}%**) tienen `Parts 1 status = Open`, y en **{sin_inv_n:,}** notas se reporta falta de inventario o demora en despacho de parte.\n"
+                f"3. **Casos escalados a cambio/RMA:** **{rma_n:,}** órdenes mencionan validación de RMA, carta cambio o autorización por demora de repuesto.\n"
+                f"4. **Concentración por responsable y zona:**\n"
+                f"   - **Usuarios (`Changed by`):** {top_usr_d}\n"
+                f"   - **Centros (CSA):** {top_csa_d}\n"
+                f"   - **Regiones / Categorías:** {top_reg_d} | {top_cat_d}\n"
+                f"5. **Fricción con cliente / legal:** Se detectan **{riesgo_cli_n:,}** órdenes con señales de inconformidad alta, amenaza de Derecho de Petición (DP) o falta de cobertura en notas."
+            )
+
+        with box_recomienda:
+            acciones = []
+            if rep_open_n > 0:
+                acciones.append(
+                    f"**1. Barrido de repuestos abiertos ({rep_open_n:,} ODS):** Cruzar hoy mismo los pedidos `Open` con logística; para partes sin stock (`{sin_inv_n}` casos), validar boletines de reemplazo equivalente o activar carta cambio inmediata."
+                )
+            if rma_n > 0:
+                acciones.append(
+                    f"**2. Destrabar aprobaciones RMA / Cambio ({rma_n:,} ODS):** Priorizar firma y cargue de formatos RMA en casos de Open Cell / compresor que superan los 15 días para evitar que sigan sumando antigüedad."
+                )
+            if asg_n > 0:
+                acciones.append(
+                    f"**3. Aceptación inmediata de órdenes `Assigned` ({asg_n:,} ODS):** Contactar al CSA asignado en las próximas 2 horas para pasar a `Acknowledged` o reasignar el caso."
+                )
+            if reparado_pend_n > 0:
+                acciones.append(
+                    f"**4. Cierre administrativo urgente ({reparado_pend_n:,} ODS):** Existen órdenes con nota de *producto reparado* pendientes solo de subir evidencias y cerrar (`ODS`: {', '.join(ids_rep_pend)})."
+                )
+            if "SRV_PORTAL" in top_usr_d:
+                acciones.append(
+                    f"**5. Asignar dueño humano a casos en `SRV_PORTAL` ({top_usr_d['SRV_PORTAL']:,} ODS):** Auditar las órdenes cuya última actualización sigue en portal automático sin gestión reciente de agente."
+                )
+            if riesgo_cli_n > 0:
+                acciones.append(
+                    f"**6. Contención telefónica prioritaria ({riesgo_cli_n:,} ODS):** Realizar llamada de seguimiento preventivo hoy a los casos con alerta de cliente molesto/DP: **{', '.join(ids_riesgo_cli)}**."
+                )
+            if not acciones:
+                acciones.append(
+                    "**1. Seguimiento preventivo de SLA:** Mantener control diario sobre visitas programadas y cierre oportuno de evidencias en portal."
+                )
+
+            st.info(
+                "### 🛠️ ¿Qué se recomienda realizar?\n\n" + "\n\n".join(acciones)
+            )
+
+        # Tabla resumen estructurada por cuello de botella
+        st.markdown("**Resumen Agrupado por Subestado (`In Progress`) y Estado de Repuesto (`Parts 1 status`)**")
+        res_cuellos = (
+            df_diag.groupby(["In Progress", "Parts 1 status"], as_index=False)
+            .agg(
+                Cantidad_ODS=("Order ID", "count"),
+                Prom_Dias=("Process_Days_Valid", "mean"),
+                Max_Dias=("Process_Days_Valid", "max"),
+                Usuario_Principal=("Changed by", lambda s: s.value_counts().index[0]),
+                CSA_Principal=("Service Provider", lambda s: s.value_counts().index[0]),
+                Region_Principal=("Region_Nombre", lambda s: s.value_counts().index[0]),
+            )
+            .sort_values(by=["Cantidad_ODS", "Prom_Dias"], ascending=[False, False])
+        )
+        res_cuellos["% Grupo"] = (res_cuellos["Cantidad_ODS"] / max(n_diag, 1) * 100).round(1)
+        res_cuellos["Prom_Dias"] = res_cuellos["Prom_Dias"].round(1)
+        st.dataframe(res_cuellos, use_container_width=True, hide_index=True)
+
+        # Detalle completo abajo + descarga CSV
+        df_diag_sorted = df_diag.sort_values(by="Process_Days_Valid", ascending=False)
+        cols_diag_show = [
+            c for c in [
+                "Order ID", "Process_Days_Valid", "Order Status", "In Progress", "Parts 1 status",
+                "Changed by", "Changed on", "Region_Nombre", "Tienda_Nombre", "Service Provider",
+                "Service type", "Category", "Model Number", "END USER NAME", "Notes"
+            ] if c in df_diag_sorted.columns
+        ]
+
+        c_det_t, c_det_dl = st.columns([3, 1])
+        with c_det_t:
+            st.markdown(f"**Detalle de las {n_diag:,} Órdenes Filtradas ({filtro_antig})**")
+        with c_det_dl:
+            csv_bytes = df_diag_sorted[cols_diag_show].to_csv(index=False).encode("utf-8-sig")
+            st.download_button(
+                label="⬇️ Descargar detalle (.csv)",
+                data=csv_bytes,
+                file_name=f"hisense_diagnostico_{pd.Timestamp(fecha_sel).strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+            )
+
+        st.dataframe(df_diag_sorted[cols_diag_show], use_container_width=True, hide_index=True)
