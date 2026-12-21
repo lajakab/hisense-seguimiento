@@ -714,9 +714,206 @@ with tab_resumen:
         )
         fig_mod.update_layout(height=360, yaxis={"categoryorder": "total ascending"}, margin=dict(t=35, b=10))
         st.plotly_chart(fig_mod, use_container_width=True)
-    with c_m2:
+   with c_m2:
         st.dataframe(res_mod, use_container_width=True, height=360, hide_index=True)
 
+    # >>> PEGAR DESDE AQUÍ (mantener 4 espacios de sangría dentro de tab_resumen) <<<
+    st.subheader("6. Detalle de Órdenes por Semáforo de Antigüedad (Notas y Resumen de Interacciones)")
+
+    def construir_resumen_notas_interacciones(
+        df_objetivo: pd.DataFrame,
+        df_hist_full: pd.DataFrame,
+        fecha_corte_sel,
+    ) -> pd.Series:
+        import re
+
+        if df_objetivo.empty:
+            return pd.Series(dtype=str)
+
+        ids_obj = set(df_objetivo["Order ID"].unique())
+        fecha_lim = pd.Timestamp(fecha_corte_sel)
+        hist_sub = (
+            df_hist_full[
+                (df_hist_full["Order ID"].isin(ids_obj))
+                & (df_hist_full["Fecha_Descarga"] <= fecha_lim)
+            ]
+            .sort_values(["Order ID", "Fecha_Descarga"])
+            .copy()
+        )
+        grupos_hist = {oid: g for oid, g in hist_sub.groupby("Order ID", sort=False)}
+
+        reglas_tema = [
+            (r"molest|enojad|pondra dp|derecho de petici|\bsic\b|queja|reclamo|inconform|demanda|no tiene cobertura", "Riesgo cliente/DP/SIC"),
+            (r"rma|carta cambio|autoriza cambio|cambio del producto|devoluci[oó]n|reembolso|refund|nota cr[eé]dito", "Trámite RMA/Cambio"),
+            (r"producto reparado|cargar las evidencias|cierre de la ods|pendiente cierre|listo para entrega", "Reparado pend. evidencias/cierre"),
+            (r"no disponible en inventario|sin stock|agotad|espera de que llegue|pendiente pedido|demora en despacho|backorder", "Demora/sin stock repuesto"),
+            (r"no contesta|no responde|buz[oó]n|ilocalizable|cliente ausente|sin contacto", "Sin contacto cliente"),
+            (r"visita|agend|programad|reprogram", "Gestión de visita/agenda"),
+            (r"open cell|compresor|tarjeta|main\b|display|panel|pantalla|diagn[oó]stic", "Hallazgo técnico/parte"),
+        ]
+
+        resultados = []
+        for _, row in df_objetivo.iterrows():
+            oid = row["Order ID"]
+            nota_act = str(row.get("Notes", "") or "").strip()
+            parts_act = str(row.get("Parts 1 status", "") or "").strip()
+            estatus_act = str(row.get("Order Status", "") or "").strip()
+            subestado_act = str(row.get("In Progress", "") or "").strip()
+            usr_act = str(row.get("Changed by", "") or "").strip()
+
+            g = grupos_hist.get(oid)
+            # Consolidar notas del corte actual + cortes previos distintos (si se sobrescribieron)
+            notas_unicas = []
+            if g is not None and not g.empty:
+                for n_val in g["Notes"].fillna("").astype(str).str.strip().tolist():
+                    if n_val and n_val not in notas_unicas:
+                        notas_unicas.append(n_val)
+            texto_analisis = " \n ".join(notas_unicas) if notas_unicas else nota_act
+            texto_low = texto_analisis.lower()
+
+            partes = []
+
+            # 1. Temas clave detectados en las notas (actual + historial)
+            temas = [etq for pat, etq in reglas_tema if re.search(pat, texto_low)]
+            if temas:
+                partes.append("Temas: " + ", ".join(temas))
+
+            # 2. Lectura de la nota actual
+            lineas_nota = [ln.strip() for ln in re.split(r"[\r\n]+", nota_act) if ln.strip()]
+            if not nota_act and not notas_unicas:
+                partes.append("Sin notas registradas")
+            elif lineas_nota:
+                ultima_ln = re.sub(r"\s+", " ", lineas_nota[-1])
+                recorte = ultima_ln[:95] + ("..." if len(ultima_ln) > 95 else "")
+                if len(lineas_nota) > 1:
+                    partes.append(f"Última nota ({len(lineas_nota)} líneas): {recorte}")
+                elif not temas:
+                    partes.append(f"Nota: {recorte}")
+            elif notas_unicas:
+                nota_prev = re.sub(r"\s+", " ", notas_unicas[-1])
+                partes.append(f"Nota previa: {nota_prev[:80]}{'...' if len(nota_prev) > 80 else ''}")
+
+            # 3. Alertas operativas vigentes
+            if parts_act.lower() == "open":
+                partes.append("Repuesto Open")
+            if estatus_act.lower() == "assigned":
+                partes.append("Pend. aceptar (Assigned)")
+
+            # 4. Evolución e interacciones entre cortes
+            if g is not None and not g.empty:
+                n_cortes = len(g)
+                if n_cortes > 1:
+                    estados_seq = g["In Progress"].astype(str).tolist()
+                    seq_unicos = [estados_seq[0]]
+                    for st_val in estados_seq[1:]:
+                        if st_val != seq_unicos[-1]:
+                            seq_unicos.append(st_val)
+
+                    fecha_ini_racha = g["Fecha_Descarga"].iloc[-1]
+                    for i in range(n_cortes - 1, -1, -1):
+                        if str(g["In Progress"].iloc[i]) == subestado_act:
+                            fecha_ini_racha = g["Fecha_Descarga"].iloc[i]
+                        else:
+                            break
+                    dias_sin_cambio = int((fecha_lim - pd.Timestamp(fecha_ini_racha)).days)
+
+                    n_notas_hist = len(notas_unicas)
+                    usuarios_seq = [
+                        u for u in dict.fromkeys(g["Changed by"].astype(str).tolist())
+                        if u and u.lower() != "sin usuario"
+                    ]
+
+                    if len(seq_unicos) > 1:
+                        partes.append(f"Flujo ({n_cortes} cortes): {' → '.join(seq_unicos[-3:])}")
+                    else:
+                        partes.append(f"Sin cambio subestado en {n_cortes} cortes ({dias_sin_cambio}d)")
+
+                    if n_notas_hist == 0:
+                        partes.append("0 notas en cortes")
+                    elif n_notas_hist == 1:
+                        partes.append("Nota sin cambio")
+                    else:
+                        partes.append(f"{n_notas_hist} notas distintas")
+
+                    if usuarios_seq == ["SRV_PORTAL"]:
+                        partes.append("Solo SRV_PORTAL")
+                    elif len(usuarios_seq) > 1:
+                        partes.append(f"Usuarios: {' → '.join(usuarios_seq[-3:])}")
+                else:
+                    partes.append("1 corte observado")
+                    if usr_act.upper() == "SRV_PORTAL":
+                        partes.append("Solo SRV_PORTAL")
+
+            resultados.append(" | ".join(partes))
+
+        return pd.Series(resultados, index=df_objetivo.index)
+
+    filtro_sem = st.radio(
+        "Selecciona el rango del Semáforo (`Process Days` válidos <= 300d):",
+        options=["Todas", "<= 4 días", ">= 5 días", ">= 7 días", ">= 15 días", ">= 20 días", ">= 30 días"],
+        index=3,
+        horizontal=True,
+        key="radio_resumen_semaforo",
+    )
+
+    df_sem = df_corte.copy()
+    if filtro_sem == "<= 4 días":
+        df_sem = df_sem[df_sem["Process_Days_Valid"] <= 4].copy()
+    elif filtro_sem == ">= 5 días":
+        df_sem = df_sem[df_sem["Process_Days_Valid"] >= 5].copy()
+    elif filtro_sem == ">= 7 días":
+        df_sem = df_sem[df_sem["Process_Days_Valid"] >= 7].copy()
+    elif filtro_sem == ">= 15 días":
+        df_sem = df_sem[df_sem["Process_Days_Valid"] >= 15].copy()
+    elif filtro_sem == ">= 20 días":
+        df_sem = df_sem[df_sem["Process_Days_Valid"] >= 20].copy()
+    elif filtro_sem == ">= 30 días":
+        df_sem = df_sem[df_sem["Process_Days_Valid"] >= 30].copy()
+
+    if df_sem.empty:
+        st.success(f"No hay órdenes para el filtro **{filtro_sem}** con los filtros activos.")
+    else:
+        df_sem_sorted = df_sem.sort_values(
+            by="Process_Days_Valid", ascending=False, na_position="last"
+        ).copy()
+        df_sem_sorted["Resumen_Notas_Interacciones"] = construir_resumen_notas_interacciones(
+            df_sem_sorted, df, fecha_sel
+        )
+
+        cols_sem_show = [
+            c for c in [
+                "Order ID", "Process_Days_Valid", "Order Status", "In Progress", "Parts 1 status",
+                "Changed by", "Created By", "Changed on", "Region_Nombre", "Tienda_Nombre",
+                "Service Provider", "Service type", "Category", "Model Number", "END USER NAME",
+                "Notes", "Resumen_Notas_Interacciones"
+            ] if c in df_sem_sorted.columns
+        ]
+
+        c_sem_t, c_sem_dl = st.columns([3, 1])
+        with c_sem_t:
+            st.markdown(f"**Detalle de las {len(df_sem_sorted):,} Órdenes Filtradas ({filtro_sem})**")
+        with c_sem_dl:
+            csv_sem_bytes = df_sem_sorted[cols_sem_show].to_csv(index=False).encode("utf-8-sig")
+            st.download_button(
+                label="⬇️ Descargar detalle (.csv)",
+                data=csv_sem_bytes,
+                file_name=f"hisense_resumen_semaforo_{pd.Timestamp(fecha_sel).strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+                key="btn_dl_resumen_semaforo",
+            )
+
+        st.dataframe(
+            df_sem_sorted[cols_sem_show],
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Notes": st.column_config.TextColumn("Notes", width="large"),
+                "Resumen_Notas_Interacciones": st.column_config.TextColumn(
+                    "Resumen (Notas e Interacciones)", width="large"
+                ),
+            },
+        )
+    # >>> HASTA AQUÍ <<<
 # ==============================================================================
 # TAB 2: NUEVOS INGRESOS, CIERRES Y MIGRACIÓN DE RANGOS (CORTE ANTERIOR / 7D / INICIAL)
 # ==============================================================================
