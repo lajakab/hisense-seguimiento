@@ -714,7 +714,7 @@ with tab_resumen:
         )
         fig_mod.update_layout(height=360, yaxis={"categoryorder": "total ascending"}, margin=dict(t=35, b=10))
         st.plotly_chart(fig_mod, use_container_width=True)
-   with c_m2:
+    with c_m2:
         st.dataframe(res_mod, use_container_width=True, height=360, hide_index=True)
 
     # >>> PEGAR DESDE AQUÍ (mantener 4 espacios de sangría dentro de tab_resumen) <<<
