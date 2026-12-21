@@ -715,20 +715,25 @@ with tab_resumen:
         fig_mod.update_layout(height=360, yaxis={"categoryorder": "total ascending"}, margin=dict(t=35, b=10))
         st.plotly_chart(fig_mod, use_container_width=True)
     with c_m2:
-        st.dataframe(res_mod, use_container_width=True, height=360, hide_index=True)
-
-    # >>> PEGAR DESDE AQUÍ (mantener 4 espacios de sangría dentro de tab_resumen) <<<
-    st.subheader("6. Detalle de Órdenes por Semáforo de Antigüedad (Notas y Resumen de Interacciones)")
+        st.subheader("6. Detalle de Órdenes por Semáforo de Antigüedad (Notas y Resumen de Interacciones)")
 
     def construir_resumen_notas_interacciones(
         df_objetivo: pd.DataFrame,
         df_hist_full: pd.DataFrame,
         fecha_corte_sel,
-    ) -> pd.Series:
+    ) -> pd.DataFrame:
         import re
 
+        cols_meta = [
+            "Resumen_Notas_Interacciones",
+            "Dias_Sin_Cambio_Sub",
+            "Solo_SRV_Portal",
+            "Nota_Sin_Cambio_Hist",
+            "Temas_Detectados",
+            "N_Cortes_Hist",
+        ]
         if df_objetivo.empty:
-            return pd.Series(dtype=str)
+            return pd.DataFrame(columns=cols_meta)
 
         ids_obj = set(df_objetivo["Order ID"].unique())
         fecha_lim = pd.Timestamp(fecha_corte_sel)
@@ -748,11 +753,12 @@ with tab_resumen:
             (r"producto reparado|cargar las evidencias|cierre de la ods|pendiente cierre|listo para entrega", "Reparado pend. evidencias/cierre"),
             (r"no disponible en inventario|sin stock|agotad|espera de que llegue|pendiente pedido|demora en despacho|backorder", "Demora/sin stock repuesto"),
             (r"no contesta|no responde|buz[oó]n|ilocalizable|cliente ausente|sin contacto", "Sin contacto cliente"),
+            (r"validaci[oó]n|aprobaci[oó]n|free of charge|\bfoc\b|garant[ií]a", "Validación/aprobación"),
             (r"visita|agend|programad|reprogram", "Gestión de visita/agenda"),
             (r"open cell|compresor|tarjeta|main\b|display|panel|pantalla|diagn[oó]stic", "Hallazgo técnico/parte"),
         ]
 
-        resultados = []
+        filas_meta = []
         for _, row in df_objetivo.iterrows():
             oid = row["Order ID"]
             nota_act = str(row.get("Notes", "") or "").strip()
@@ -762,7 +768,6 @@ with tab_resumen:
             usr_act = str(row.get("Changed by", "") or "").strip()
 
             g = grupos_hist.get(oid)
-            # Consolidar notas del corte actual + cortes previos distintos (si se sobrescribieron)
             notas_unicas = []
             if g is not None and not g.empty:
                 for n_val in g["Notes"].fillna("").astype(str).str.strip().tolist():
@@ -796,10 +801,17 @@ with tab_resumen:
             # 3. Alertas operativas vigentes
             if parts_act.lower() == "open":
                 partes.append("Repuesto Open")
+            elif parts_act.lower() == "free of charge":
+                partes.append("Parte Free of Charge")
             if estatus_act.lower() == "assigned":
                 partes.append("Pend. aceptar (Assigned)")
 
             # 4. Evolución e interacciones entre cortes
+            dias_sin_cambio = 0
+            solo_srv = usr_act.upper() == "SRV_PORTAL"
+            nota_sin_cambio = False
+            n_cortes = 1
+
             if g is not None and not g.empty:
                 n_cortes = len(g)
                 if n_cortes > 1:
@@ -830,23 +842,238 @@ with tab_resumen:
 
                     if n_notas_hist == 0:
                         partes.append("0 notas en cortes")
+                        nota_sin_cambio = True
                     elif n_notas_hist == 1:
                         partes.append("Nota sin cambio")
+                        nota_sin_cambio = True
                     else:
                         partes.append(f"{n_notas_hist} notas distintas")
 
                     if usuarios_seq == ["SRV_PORTAL"]:
                         partes.append("Solo SRV_PORTAL")
-                    elif len(usuarios_seq) > 1:
-                        partes.append(f"Usuarios: {' → '.join(usuarios_seq[-3:])}")
+                        solo_srv = True
+                    else:
+                        solo_srv = False
+                        if len(usuarios_seq) > 1:
+                            partes.append(f"Usuarios: {' → '.join(usuarios_seq[-3:])}")
                 else:
                     partes.append("1 corte observado")
-                    if usr_act.upper() == "SRV_PORTAL":
+                    if solo_srv:
                         partes.append("Solo SRV_PORTAL")
 
-            resultados.append(" | ".join(partes))
+            filas_meta.append({
+                "Resumen_Notas_Interacciones": " | ".join(partes),
+                "Dias_Sin_Cambio_Sub": dias_sin_cambio,
+                "Solo_SRV_Portal": solo_srv,
+                "Nota_Sin_Cambio_Hist": nota_sin_cambio,
+                "Temas_Detectados": ", ".join(temas),
+                "N_Cortes_Hist": n_cortes,
+            })
 
-        return pd.Series(resultados, index=df_objetivo.index)
+        return pd.DataFrame(filas_meta, index=df_objetivo.index)
+
+    def generar_excel_semaforo(
+        df_export: pd.DataFrame,
+        col_labels: dict,
+        titulo_rango: str,
+        fecha_corte_str: str,
+        kpis_resumen: list,
+        hallazgos_txt: list,
+        acciones_txt: list,
+    ) -> bytes:
+        import io
+        import re
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        from openpyxl.utils import get_column_letter
+
+        def limpiar_texto_excel(valor):
+            if pd.isna(valor):
+                return ""
+            txt = str(valor)
+            return re.sub(r"[\x00-\x08\x0b-\x0c\x0e-\x1f]", "", txt)
+
+        wb = Workbook()
+
+        # ---------- HOJA 1: DETALLE EXACTO (FORMATO LIMPIO COMO EN PANTALLA) ----------
+        ws = wb.active
+        ws.title = "Detalle Órdenes"
+        ws.views.sheetView[0].showGridLines = False
+
+        fill_header = PatternFill("solid", fgColor="F1F5F9")
+        fill_zebra = PatternFill("solid", fgColor="F8FAFC")
+        fill_white = PatternFill("solid", fgColor="FFFFFF")
+        border_thin = Side(border_style="thin", color="E2E8F0")
+        border_head_bottom = Side(border_style="medium", color="CBD5E1")
+
+        font_header = Font(name="Calibri", size=10, bold=True, color="475569")
+        font_cell = Font(name="Calibri", size=10, bold=False, color="0F172A")
+
+        borde_celda = Border(left=border_thin, right=border_thin, top=border_thin, bottom=border_thin)
+        borde_header = Border(left=border_thin, right=border_thin, top=border_thin, bottom=border_head_bottom)
+
+        cols_df = list(df_export.columns)
+        cols_num_derecha = {"Process_Days_Valid"}
+        cols_wrap = {"Notes", "Resumen_Notas_Interacciones", "Service Provider", "Tienda_Nombre"}
+
+        anchos_base = {
+            "Order ID": 14,
+            "Process_Days_Valid": 18,
+            "Order Status": 15,
+            "In Progress": 19,
+            "Parts 1 status": 16,
+            "Changed by": 15,
+            "Created By": 15,
+            "Changed on": 20,
+            "Region_Nombre": 17,
+            "Tienda_Nombre": 30,
+            "Service Provider": 32,
+            "Service type": 14,
+            "Category": 11,
+            "Model Number": 16,
+            "END USER NAME": 24,
+            "Notes": 54,
+            "Resumen_Notas_Interacciones": 58,
+        }
+
+        ws.row_dimensions[1].height = 26
+        for col_idx, col_name in enumerate(cols_df, start=1):
+            label = col_labels.get(col_name, col_name)
+            celda = ws.cell(row=1, column=col_idx, value=label)
+            celda.font = font_header
+            celda.fill = fill_header
+            celda.border = borde_header
+            celda.alignment = Alignment(
+                horizontal="right" if col_name in cols_num_derecha else "left",
+                vertical="center",
+                wrap_text=True,
+            )
+
+        anchos_calc = [anchos_base.get(c, max(14, min(32, len(col_labels.get(c, c)) + 4))) for c in cols_df]
+        for row_idx, (_, row_vals) in enumerate(df_export.iterrows(), start=2):
+            fill_fila = fill_white if row_idx % 2 == 0 else fill_zebra
+            max_lineas = 1
+            for col_idx, col_name in enumerate(cols_df, start=1):
+                raw_v = row_vals[col_name]
+                celda = ws.cell(row=row_idx, column=col_idx)
+                celda.font = font_cell
+                celda.fill = fill_fila
+                celda.border = borde_celda
+
+                if col_name == "Process_Days_Valid":
+                    if pd.notna(raw_v):
+                        num_val = float(raw_v)
+                        celda.value = int(num_val) if num_val.is_integer() else round(num_val, 1)
+                        celda.number_format = "0" if num_val.is_integer() else "0.0"
+                    else:
+                        celda.value = ""
+                    celda.alignment = Alignment(horizontal="right", vertical="top")
+                elif col_name == "Order ID":
+                    txt_id = limpiar_texto_excel(raw_v)
+                    celda.value = txt_id
+                    celda.data_type = "s"
+                    celda.number_format = "@"
+                    celda.alignment = Alignment(horizontal="right", vertical="top")
+                else:
+                    txt_val = limpiar_texto_excel(raw_v)
+                    celda.value = txt_val
+                    celda.data_type = "s"
+                    celda.number_format = "@"
+                    usa_wrap = col_name in cols_wrap
+                    celda.alignment = Alignment(horizontal="left", vertical="top", wrap_text=usa_wrap)
+                    if usa_wrap and txt_val:
+                        w_col = max(anchos_calc[col_idx - 1], 16)
+                        lineas_est = 0
+                        for ln in txt_val.splitlines() or [txt_val]:
+                            lineas_est += max(1, (len(ln) + int(w_col) - 2) // max(int(w_col) - 2, 1))
+                        if lineas_est > max_lineas:
+                            max_lineas = lineas_est
+                    elif len(txt_val) + 3 > anchos_calc[col_idx - 1] and col_name not in cols_wrap:
+                        anchos_calc[col_idx - 1] = min(38, len(txt_val) + 3)
+
+            ws.row_dimensions[row_idx].height = min(145, max(20, max_lineas * 14.5))
+
+        for col_idx, ancho in enumerate(anchos_calc, start=1):
+            ws.column_dimensions[get_column_letter(col_idx)].width = ancho
+
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(cols_df))}{len(df_export) + 1}"
+
+        # ---------- HOJA 2: RESUMEN Y ANÁLISIS DEL RANGO SELECCIONADO ----------
+        ws_res = wb.create_sheet(title="Resumen y Análisis")
+        ws_res.views.sheetView[0].showGridLines = False
+
+        fill_titulo = PatternFill("solid", fgColor="0F172A")
+        fill_sec_warn = PatternFill("solid", fgColor="FFFBEB")
+        fill_sec_info = PatternFill("solid", fgColor="EFF6FF")
+        font_titulo = Font(name="Calibri", size=13, bold=True, color="FFFFFF")
+        font_sub = Font(name="Calibri", size=10, bold=True, color="334155")
+        font_sec_warn = Font(name="Calibri", size=11, bold=True, color="92400E")
+        font_sec_info = Font(name="Calibri", size=11, bold=True, color="1E40AF")
+
+        def escribir_bloque_lista(fila_ini: int, titulo_sec: str, items: list, f_font, f_fill) -> int:
+            ws_res.merge_cells(start_row=fila_ini, start_column=1, end_row=fila_ini, end_column=2)
+            ch = ws_res.cell(row=fila_ini, column=1, value=titulo_sec)
+            ch.font = f_font
+            ch.fill = f_fill
+            ch.border = borde_celda
+            ws_res.cell(row=fila_ini, column=2).border = borde_celda
+            ws_res.row_dimensions[fila_ini].height = 24
+            r_next = fila_ini + 1
+
+            for item in items:
+                ws_res.merge_cells(start_row=r_next, start_column=1, end_row=r_next, end_column=2)
+                txt_limpio = limpiar_texto_excel(item)
+                ci = ws_res.cell(row=r_next, column=1, value=txt_limpio)
+                ci.font = font_cell
+                ci.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+                ci.border = borde_celda
+                ws_res.cell(row=r_next, column=2).border = borde_celda
+                lineas_est = sum(max(1, (len(ln) + 109) // 110) for ln in (txt_limpio.splitlines() or [txt_limpio]))
+                ws_res.row_dimensions[r_next].height = max(20, lineas_est * 15)
+                r_next += 1
+            return r_next
+
+        ws_res.merge_cells("A1:B1")
+        c_t = ws_res["A1"]
+        c_t.value = f"Resumen y Análisis — Rango {titulo_rango} (Corte {fecha_corte_str})"
+        c_t.font = font_titulo
+        c_t.fill = fill_titulo
+        c_t.alignment = Alignment(horizontal="left", vertical="center")
+        ws_res.row_dimensions[1].height = 28
+
+        r_cur = 3
+        for col_i, h_lbl in [(1, "Indicador"), (2, "Valor")]:
+            hc = ws_res.cell(row=r_cur, column=col_i, value=h_lbl)
+            hc.font = font_header
+            hc.fill = fill_header
+            hc.border = borde_header
+        ws_res.row_dimensions[r_cur].height = 22
+        r_cur += 1
+
+        for k_lbl, k_val in kpis_resumen:
+            ck = ws_res.cell(row=r_cur, column=1, value=limpiar_texto_excel(k_lbl))
+            cv = ws_res.cell(row=r_cur, column=2, value=limpiar_texto_excel(k_val))
+            ck.font = font_sub
+            cv.font = font_cell
+            ck.border = borde_celda
+            cv.border = borde_celda
+            cv.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            ws_res.row_dimensions[r_cur].height = 20
+            r_cur += 1
+
+        r_cur += 1
+        r_cur = escribir_bloque_lista(r_cur, "¿Qué está pasando con estas órdenes?", hallazgos_txt, font_sec_warn, fill_sec_warn)
+        r_cur += 1
+        escribir_bloque_lista(r_cur, "¿Qué se recomienda realizar?", acciones_txt, font_sec_info, fill_sec_info)
+
+        ws_res.column_dimensions["A"].width = 34
+        ws_res.column_dimensions["B"].width = 88
+
+        buffer = io.BytesIO()
+        wb.save(buffer)
+        buffer.seek(0)
+        return buffer.getvalue()
 
     filtro_sem = st.radio(
         "Selecciona el rango del Semáforo (`Process Days` válidos <= 300d):",
@@ -876,10 +1103,103 @@ with tab_resumen:
         df_sem_sorted = df_sem.sort_values(
             by="Process_Days_Valid", ascending=False, na_position="last"
         ).copy()
-        df_sem_sorted["Resumen_Notas_Interacciones"] = construir_resumen_notas_interacciones(
-            df_sem_sorted, df, fecha_sel
-        )
+        meta_sem = construir_resumen_notas_interacciones(df_sem_sorted, df, fecha_sel)
+        df_sem_sorted["Resumen_Notas_Interacciones"] = meta_sem["Resumen_Notas_Interacciones"]
 
+        # ---------- RESUMEN Y ANÁLISIS DINÁMICO DEL RANGO SELECCIONADO ----------
+        n_sem = len(df_sem_sorted)
+        pct_sem = (n_sem / max(len(df_corte), 1)) * 100
+        prom_sem = float(df_sem_sorted["Process_Days_Valid"].mean()) if df_sem_sorted["Process_Days_Valid"].notna().any() else 0.0
+        max_sem = int(df_sem_sorted["Process_Days_Valid"].max()) if df_sem_sorted["Process_Days_Valid"].notna().any() else 0
+
+        rep_open_sem = int((df_sem_sorted["Parts 1 status"].str.lower() == "open").sum())
+        rep_foc_sem = int((df_sem_sorted["Parts 1 status"].str.lower() == "free of charge").sum())
+        asg_sem = int((df_sem_sorted["Order Status"].str.lower() == "assigned").sum())
+        quietas_4_sem = int((meta_sem["Dias_Sin_Cambio_Sub"] > 4).sum())
+        solo_srv_sem = int(meta_sem["Solo_SRV_Portal"].sum())
+        nota_igual_sem = int(meta_sem["Nota_Sin_Cambio_Hist"].sum())
+
+        temas_low_sem = meta_sem["Temas_Detectados"].fillna("").str.lower()
+        sin_inv_sem = int(temas_low_sem.str.contains("demora/sin stock", regex=False).sum())
+        rma_sem = int(temas_low_sem.str.contains("trámite rma/cambio", regex=False).sum())
+        rep_pend_sem = int(temas_low_sem.str.contains("reparado pend", regex=False).sum())
+        riesgo_cli_sem = int(temas_low_sem.str.contains("riesgo cliente/dp/sic", regex=False).sum())
+        sin_contacto_sem = int(temas_low_sem.str.contains("sin contacto cliente", regex=False).sum())
+        mask_val = df_sem_sorted["In Progress"].str.lower().str.contains("validat|refund", regex=True)
+        validacion_sem = int(mask_val.sum())
+        mask_foc_val = (df_sem_sorted["Parts 1 status"].str.lower() == "free of charge") | mask_val
+        n_foc_val = int(mask_foc_val.sum())
+        sin_nota_sem = int((df_sem_sorted["Notes"].fillna("").str.strip() == "").sum())
+
+        ids_rep_open = df_sem_sorted.loc[df_sem_sorted["Parts 1 status"].str.lower() == "open", "Order ID"].astype(str).head(6).tolist()
+        ids_foc_val = df_sem_sorted.loc[mask_foc_val, "Order ID"].astype(str).head(6).tolist()
+        ids_srv = df_sem_sorted.loc[meta_sem["Solo_SRV_Portal"], "Order ID"].astype(str).head(6).tolist()
+        ids_riesgo = df_sem_sorted.loc[temas_low_sem.str.contains("riesgo cliente/dp/sic", regex=False), "Order ID"].astype(str).head(6).tolist()
+        ids_rep_pend = df_sem_sorted.loc[temas_low_sem.str.contains("reparado pend", regex=False), "Order ID"].astype(str).head(6).tolist()
+        ids_asg = df_sem_sorted.loc[df_sem_sorted["Order Status"].str.lower() == "assigned", "Order ID"].astype(str).head(6).tolist()
+
+        top_ip_s = df_sem_sorted["In Progress"].value_counts().head(3).to_dict()
+        top_csa_s = df_sem_sorted["Service Provider"].value_counts().head(3).to_dict()
+        top_reg_s = df_sem_sorted["Region_Nombre"].value_counts().head(3).to_dict()
+        top_tda_s = df_sem_sorted["Tienda_Nombre"].value_counts().head(2).to_dict()
+        top_usr_s = df_sem_sorted["Changed by"].value_counts().head(3).to_dict()
+        top_cat_s = df_sem_sorted["Category"].value_counts().head(3).to_dict()
+
+        sm1, sm2, sm3, sm4, sm5 = st.columns(5)
+        sm1.metric(f"Órdenes ({filtro_sem})", f"{n_sem:,}", delta=f"{pct_sem:.1f}% del corte", delta_color="off")
+        sm2.metric("Prom. / Máx. Días", f"{prom_sem:.1f} d", delta=f"Máx: {max_sem} días", delta_color="inverse" if max_sem >= 7 else "off")
+        sm3.metric("Repuestos Open / FOC", f"{rep_open_sem:,}", delta=f"Free of Charge: {rep_foc_sem}", delta_color="inverse" if rep_open_sem > 0 else "off")
+        sm4.metric("Sin cambio >4d / Portal", f"{quietas_4_sem:,}", delta=f"Solo SRV_PORTAL: {solo_srv_sem}", delta_color="inverse" if (quietas_4_sem > 0 or solo_srv_sem > 0) else "off")
+        sm5.metric("Riesgo DP / RMA", f"{riesgo_cli_sem:,}", delta=f"RMA/Cambio: {rma_sem} | Sin stock: {sin_inv_sem}", delta_color="inverse" if riesgo_cli_sem > 0 else "off")
+
+        hallazgos_md = [
+            f"- **Concentración por subestado (`In Progress`):** {top_ip_s}.",
+            f"- **Gestión de repuestos y trámites:** **{rep_open_sem:,}** en `Open`, **{rep_foc_sem:,}** en `Free of Charge`, **{validacion_sem:,}** en validación/reembolso (`On validation`/`Refund`).",
+            f"- **Principales hallazgos en notas:** Sin stock/demora parte (**{sin_inv_sem:,}**), RMA/Cambio (**{rma_sem:,}**), Reparado pend. cierre (**{rep_pend_sem:,}**), Sin contacto (**{sin_contacto_sem:,}**), Riesgo cliente/DP/SIC (**{riesgo_cli_sem:,}**), Sin nota actual (**{sin_nota_sem:,}**).",
+            f"- **Movimiento histórico y control:** **{quietas_4_sem:,}** sin cambio de subestado en `> 4 días`, **{nota_igual_sem:,}** con nota repetida entre cortes y **{solo_srv_sem:,}** bajo `SRV_PORTAL` sin último toque de agente.",
+            f"- **Concentración operativa:** Regiones **{top_reg_s}** | Tiendas **{top_tda_s}** | CSA **{top_csa_s}** | Usuarios **{top_usr_s}** | Categoría **{top_cat_s}**.",
+        ]
+
+        if n_sem <= 5:
+            hallazgos_md.append("- **Lectura puntual por orden:**")
+            for _, r_caso in df_sem_sorted.iterrows():
+                dias_txt = f"{int(r_caso['Process_Days_Valid'])}d" if pd.notna(r_caso["Process_Days_Valid"]) else "N/A"
+                hallazgos_md.append(
+                    f"  - **ODS `{r_caso['Order ID']}` ({dias_txt})** — `{r_caso['In Progress']}` | Parte: `{r_caso['Parts 1 status']}` | "
+                    f"CSA: *{r_caso['Service Provider']}* ({r_caso['Region_Nombre']}) | Usuario: `{r_caso['Changed by']}` → {r_caso['Resumen_Notas_Interacciones']}"
+                )
+
+        acciones_md = []
+        if riesgo_cli_sem > 0:
+            acciones_md.append(f"- **Contención prioritaria cliente/DP ({riesgo_cli_sem:,} ODS):** Contactar hoy mismo para prevenir escalamiento formal (`ODS`: {', '.join(ids_riesgo)}).")
+        if rep_open_sem > 0:
+            acciones_md.append(f"- **Seguimiento logístico de repuestos `Open` ({rep_open_sem:,} ODS):** Confirmar ETA de despacho o activar reemplazo/carta cambio si no hay stock (`ODS`: {', '.join(ids_rep_open)}).")
+        if n_foc_val > 0:
+            acciones_md.append(f"- **Destrabar aprobaciones `Free of Charge` / `On validation` ({n_foc_val:,} ODS):** Validar autorización interna para que el caso no siga sumando días (`ODS`: {', '.join(ids_foc_val)}).")
+        if rma_sem > 0:
+            acciones_md.append(f"- **Agilizar RMA / carta cambio ({rma_sem:,} ODS):** Cerrar firma y cargue documental para liberar casos vencidos.")
+        if rep_pend_sem > 0:
+            acciones_md.append(f"- **Cierre administrativo urgente ({rep_pend_sem:,} ODS):** Subir evidencias y cerrar órdenes que ya registran producto reparado (`ODS`: {', '.join(ids_rep_pend)}).")
+        if solo_srv_sem > 0:
+            acciones_md.append(f"- **Asignar responsable humano a `SRV_PORTAL` ({solo_srv_sem:,} ODS):** Revisar y actualizar gestión real por un agente (`ODS`: {', '.join(ids_srv)}).")
+        if asg_sem > 0:
+            acciones_md.append(f"- **Acelerar aceptación de `Assigned` ({asg_sem:,} ODS):** Confirmar toma del caso por el CSA o reasignar (`ODS`: {', '.join(ids_asg)}).")
+        if not acciones_md:
+            if filtro_sem == "<= 4 días":
+                acciones_md.append("- **Seguimiento preventivo dentro de SLA:** Verificar agendamiento de primera visita y disponibilidad temprana de repuestos para evitar que estas órdenes crucen a `>= 5 días`.")
+            else:
+                acciones_md.append("- **Control operativo de cierre:** Revisar avances con cada CSA asignado y asegurar actualización oportuna de notas en portal.")
+
+        c_an1, c_an2 = st.columns(2)
+        with c_an1:
+            if filtro_sem == "<= 4 días" and riesgo_cli_sem == 0:
+                st.success(f"**🔍 Resumen y análisis ({n_sem:,} órdenes | {filtro_sem})**\n\n" + "\n".join(hallazgos_md))
+            else:
+                st.warning(f"**🔍 ¿Qué está pasando con estas {n_sem:,} órdenes ({filtro_sem})?**\n\n" + "\n".join(hallazgos_md))
+        with c_an2:
+            st.info(f"**🛠️ ¿Qué se recomienda realizar?**\n\n" + "\n".join(acciones_md))
+
+        # ---------- TABLA Y DESCARGA EXCEL CON FORMATO ----------
         cols_sem_show = [
             c for c in [
                 "Order ID", "Process_Days_Valid", "Order Status", "In Progress", "Parts 1 status",
@@ -889,16 +1209,45 @@ with tab_resumen:
             ] if c in df_sem_sorted.columns
         ]
 
+        col_labels_sem = {
+            "Resumen_Notas_Interacciones": "Resumen (Notas e Interacciones)"
+        }
+
         c_sem_t, c_sem_dl = st.columns([3, 1])
         with c_sem_t:
-            st.markdown(f"**Detalle de las {len(df_sem_sorted):,} Órdenes Filtradas ({filtro_sem})**")
+            st.markdown(f"**Detalle de las {n_sem:,} Órdenes Filtradas ({filtro_sem})**")
         with c_sem_dl:
-            csv_sem_bytes = df_sem_sorted[cols_sem_show].to_csv(index=False).encode("utf-8-sig")
+            kpis_excel = [
+                ("Rango seleccionado", filtro_sem),
+                ("Fecha de corte", pd.Timestamp(fecha_sel).strftime("%d/%m/%Y")),
+                ("Total órdenes filtradas", f"{n_sem:,} ({pct_sem:.1f}% del corte)"),
+                ("Promedio / Máximo días", f"{prom_sem:.1f} d / Máx: {max_sem} d"),
+                ("Repuestos Open / Free of Charge", f"{rep_open_sem:,} / {rep_foc_sem:,}"),
+                ("Sin cambio >4d / Solo SRV_PORTAL", f"{quietas_4_sem:,} / {solo_srv_sem:,}"),
+                ("Riesgo DP-SIC / RMA / Sin stock", f"{riesgo_cli_sem:,} / {rma_sem:,} / {sin_inv_sem:,}"),
+            ]
+            limpiar_md = lambda s: s.replace("**", "").replace("`", "").replace("*", "")
+            hallazgos_excel = [limpiar_md(x) for x in hallazgos_md]
+            acciones_excel = [limpiar_md(x) for x in acciones_md]
+
+            slug_rango = (
+                filtro_sem.replace("<=", "le").replace(">=", "ge")
+                .replace("í", "i").replace(" ", "_")
+            )
+            xlsx_bytes = generar_excel_semaforo(
+                df_export=df_sem_sorted[cols_sem_show],
+                col_labels=col_labels_sem,
+                titulo_rango=filtro_sem,
+                fecha_corte_str=pd.Timestamp(fecha_sel).strftime("%d/%m/%Y"),
+                kpis_resumen=kpis_excel,
+                hallazgos_txt=hallazgos_excel,
+                acciones_txt=acciones_excel,
+            )
             st.download_button(
-                label="⬇️ Descargar detalle (.csv)",
-                data=csv_sem_bytes,
-                file_name=f"hisense_resumen_semaforo_{pd.Timestamp(fecha_sel).strftime('%Y%m%d')}.csv",
-                mime="text/csv",
+                label="⬇️ Descargar detalle (.xlsx)",
+                data=xlsx_bytes,
+                file_name=f"hisense_resumen_{slug_rango}_{pd.Timestamp(fecha_sel).strftime('%Y%m%d')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 key="btn_dl_resumen_semaforo",
             )
 
@@ -913,7 +1262,6 @@ with tab_resumen:
                 ),
             },
         )
-    # >>> HASTA AQUÍ <<<
 # ==============================================================================
 # TAB 2: NUEVOS INGRESOS, CIERRES Y MIGRACIÓN DE RANGOS (CORTE ANTERIOR / 7D / INICIAL)
 # ==============================================================================
