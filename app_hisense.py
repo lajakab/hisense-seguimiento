@@ -409,10 +409,14 @@ with st.container():
         )
     with f_col2:
         os_opciones = sorted(df_base["Order Status"].unique())
+        os_default = [
+            op for op in os_opciones
+            if str(op).strip().lower() in {"acknowledged", "assigned"}
+        ]
         os_sel = st.multiselect(
             "📌 Filtro en hoja: Order Status",
             options=os_opciones,
-            default=[],
+            default=os_default,
             placeholder="Todos los Order Status...",
         )
     with f_col3:
