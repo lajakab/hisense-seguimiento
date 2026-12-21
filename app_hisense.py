@@ -1919,36 +1919,804 @@ with tab_estancados:
     ]
     st.dataframe(df_est_sel[cols_est_show], use_container_width=True, hide_index=True)
 
-# ==============================================================================
-# TAB 6: TRAZABILIDAD HISTÓRICA POR ORDEN / CLIENTE / REFERENCIA
+# TAB 6: TRAZABILIDAD HISTORICA POR ORDEN / CLIENTE / REFERENCIA
 # ==============================================================================
 with tab_traza:
     st.subheader("🔎 Trazabilidad Descarga por Descarga")
     criterio = st.text_input("Buscar por Order ID, Cliente, Modelo, Usuario o Centro de Servicio:")
+
+    def _analizar_trazabilidad_orden(df_ord_hist: pd.DataFrame, fecha_max_base, order_id_label: str) -> dict:
+        import re
+
+        ord_df = df_ord_hist.copy()
+        ord_df["Fecha_Descarga"] = pd.to_datetime(ord_df["Fecha_Descarga"], errors="coerce")
+        sort_cols = ["Fecha_Descarga"]
+        if "Changed on" in ord_df.columns:
+            ord_df["_changed_on_sort"] = pd.to_datetime(ord_df["Changed on"], errors="coerce")
+            sort_cols.append("_changed_on_sort")
+        ord_df = ord_df.sort_values(sort_cols, ascending=True, na_position="last").reset_index(drop=True)
+        if "_changed_on_sort" in ord_df.columns:
+            ord_df = ord_df.drop(columns=["_changed_on_sort"])
+
+        def _limpiar(v, default=""):
+            if pd.isna(v):
+                return default
+            s = str(v).strip()
+            return default if s in ("", "nan", "None", "NaT") else s
+
+        def _fmt_fecha(v):
+            ts = pd.to_datetime(v, errors="coerce")
+            return ts.strftime("%d/%m/%Y") if pd.notna(ts) else "N/D"
+
+        def _dias_num(row):
+            if "Process_Days_Valid" in row.index and pd.notna(row["Process_Days_Valid"]):
+                return float(row["Process_Days_Valid"])
+            for col_d in ("Process_Days_Raw", "Process Days"):
+                if col_d in row.index:
+                    val = pd.to_numeric(row[col_d], errors="coerce")
+                    if pd.notna(val):
+                        return float(val) if val <= 300 else np.nan
+            return np.nan
+
+        n_cortes = len(ord_df)
+        idx_con_fecha = ord_df.index[ord_df["Fecha_Descarga"].notna()].tolist()
+        if idx_con_fecha:
+            r_ini = ord_df.loc[idx_con_fecha[0]]
+            r_fin = ord_df.loc[idx_con_fecha[-1]]
+            idx_racha_start = idx_con_fecha[-1]
+        else:
+            r_ini = ord_df.iloc[0]
+            r_fin = ord_df.iloc[-1]
+            idx_racha_start = n_cortes - 1
+
+        f_ini = pd.to_datetime(r_ini["Fecha_Descarga"], errors="coerce")
+        f_fin = pd.to_datetime(r_fin["Fecha_Descarga"], errors="coerce")
+        f_max_global = pd.to_datetime(fecha_max_base, errors="coerce")
+        dias_seguimiento = int((f_fin - f_ini).days) if (pd.notna(f_ini) and pd.notna(f_fin)) else 0
+        sigue_en_ultimo_corte = bool(pd.notna(f_fin) and pd.notna(f_max_global) and f_fin >= f_max_global)
+
+        oid_txt = _limpiar(r_fin.get("Order ID", order_id_label), str(order_id_label))
+        estatus_fin = _limpiar(r_fin.get("Order Status"), "Sin estatus")
+        estatus_ini = _limpiar(r_ini.get("Order Status"), "Sin estatus")
+        sub_fin = _limpiar(r_fin.get("In Progress"), "Sin subestado")
+        sub_ini = _limpiar(r_ini.get("In Progress"), "Sin subestado")
+        parte_fin = _limpiar(r_fin.get("Parts 1 status"), "Sin repuesto")
+        usr_fin = _limpiar(r_fin.get("Changed by"), "Sin usuario")
+        creador = _limpiar(r_fin.get("Created By"), "Sin creador")
+        changed_on_fin = _limpiar(r_fin.get("Changed on"), "N/D")
+        region = _limpiar(r_fin.get("Region_Nombre", r_fin.get("Region.1")), "Sin región")
+        ciudad = _limpiar(r_fin.get("Suburb"), "")
+        tienda = _limpiar(r_fin.get("Tienda_Nombre", r_fin.get("Store Name")), "Sin tienda")
+        csa = _limpiar(r_fin.get("Service Provider"), "Sin centro")
+        servicio = _limpiar(r_fin.get("Service type"), "N/D")
+        categoria = _limpiar(r_fin.get("Category"), "N/D")
+        modelo = _limpiar(r_fin.get("Model Number"), "N/D")
+        cliente = _limpiar(r_fin.get("END USER NAME"), "Sin cliente")
+
+        dias_act = _dias_num(r_fin)
+        dias_ini = _dias_num(r_ini)
+        dias_raw_fin = pd.to_numeric(
+            r_fin.get("Process_Days_Raw", r_fin.get("Process Days", np.nan)), errors="coerce"
+        )
+        error_300 = bool(r_fin.get("Es_Error_300", False)) or (pd.notna(dias_raw_fin) and dias_raw_fin > 300)
+
+        cambios_col = []
+        eventos_cambio = []
+        notas_hist_unicas = []
+        notas_vistas = set()
+
+        for i in range(n_cortes):
+            row = ord_df.iloc[i]
+            f_txt = _fmt_fecha(row["Fecha_Descarga"])
+            nota_i = _limpiar(row.get("Notes"), "")
+            usr_i = _limpiar(row.get("Changed by"), "Sin usuario")
+            est_i = _limpiar(row.get("Order Status"), "Sin estatus")
+            sub_i = _limpiar(row.get("In Progress"), "Sin subestado")
+            prt_i = _limpiar(row.get("Parts 1 status"), "Sin repuesto")
+
+            if nota_i and nota_i not in notas_vistas:
+                notas_vistas.add(nota_i)
+                notas_hist_unicas.append({
+                    "Fecha": f_txt,
+                    "Changed by": usr_i,
+                    "In Progress": sub_i,
+                    "Nota": nota_i,
+                })
+
+            if i == 0:
+                cambios_col.append(f"Registro inicial ({est_i} / {sub_i})")
+                eventos_cambio.append(
+                    f"**{f_txt}:** Ingreso observado en `{est_i}` → `{sub_i}` | Parte: `{prt_i}` | Usuario: `{usr_i}`."
+                )
+                continue
+
+            prev = ord_df.iloc[i - 1]
+            diffs = []
+            for col_chk, etq_chk in [
+                ("Order Status", "Estatus"),
+                ("In Progress", "Subestado"),
+                ("Parts 1 status", "Parte"),
+                ("Service Provider", "CSA"),
+                ("Changed by", "Usuario"),
+            ]:
+                v_prev = _limpiar(prev.get(col_chk), "Sin dato")
+                v_act = _limpiar(row.get(col_chk), "Sin dato")
+                if v_prev != v_act:
+                    diffs.append(f"{etq_chk}: {v_prev} → {v_act}")
+
+            nota_prev = _limpiar(prev.get("Notes"), "")
+            if nota_prev != nota_i:
+                if nota_i and not nota_prev:
+                    diffs.append("Se agregó nota")
+                elif nota_prev and not nota_i:
+                    diffs.append("Nota quedó vacía (borrada/sobrescrita)")
+                else:
+                    diffs.append("Nota actualizada")
+
+            if diffs:
+                txt_diff = " | ".join(diffs)
+                cambios_col.append(txt_diff)
+                eventos_cambio.append(f"**{f_txt}:** {txt_diff}")
+            else:
+                cambios_col.append("Sin cambios vs. corte anterior")
+
+        ord_df["Cambios_vs_Corte_Anterior"] = cambios_col
+
+        cortes_sin_cambio_sub = 1
+        fecha_ini_racha = f_fin
+        for i in range(idx_racha_start - 1, -1, -1):
+            if _limpiar(ord_df.iloc[i].get("In Progress"), "Sin subestado") == sub_fin:
+                cortes_sin_cambio_sub += 1
+                f_row = pd.to_datetime(ord_df.iloc[i]["Fecha_Descarga"], errors="coerce")
+                if pd.notna(f_row):
+                    fecha_ini_racha = f_row
+            else:
+                break
+        dias_en_subestado = int((f_fin - fecha_ini_racha).days) if (pd.notna(f_fin) and pd.notna(fecha_ini_racha)) else 0
+
+        usuarios_seq = [
+            u for u in dict.fromkeys(_limpiar(x, "") for x in ord_df["Changed by"].tolist())
+            if u and u.lower() != "sin usuario"
+        ]
+        solo_srv_portal = (usuarios_seq == ["SRV_PORTAL"]) or (len(usuarios_seq) == 0 and usr_fin.upper() == "SRV_PORTAL")
+        ultimo_fue_portal = usr_fin.upper() == "SRV_PORTAL"
+
+        texto_notas_full = " \n ".join(n["Nota"] for n in notas_hist_unicas).lower()
+        reglas_tema = [
+            ("riesgo", r"molest|enojad|pondra dp|derecho de petici|\bsic\b|queja|reclamo|inconform|demanda|no tiene cobertura|escalad", "Riesgo cliente / DP / SIC"),
+            ("rma", r"rma|carta cambio|autoriza cambio|cambio del producto|devoluci[oó]n|reembolso|refund|nota cr[eé]dito", "Trámite RMA / Cambio / Refund"),
+            ("reparado", r"producto reparado|cargar las evidencias|cierre de la ods|pendiente cierre|listo para entrega", "Reparado pend. evidencias o cierre"),
+            ("sin_stock", r"no disponible en inventario|sin stock|agotad|espera de que llegue|pendiente pedido|demora en despacho|backorder", "Demora / sin stock de repuesto"),
+            ("sin_contacto", r"no contesta|no responde|buz[oó]n|ilocalizable|cliente ausente|sin contacto", "Sin contacto con cliente"),
+            ("validacion", r"validaci[oó]n|aprobaci[oó]n|free of charge|\bfoc\b|garant[ií]a", "Validación / aprobación / FOC"),
+            ("visita", r"visita|agend|programad|reprogram", "Gestión de visita / agenda"),
+            ("tecnico", r"open cell|compresor|tarjeta|main\b|display|panel|pantalla|diagn[oó]stic", "Hallazgo técnico / parte"),
+        ]
+        temas_cod, temas_lbl = [], []
+        for cod, pat, etq in reglas_tema:
+            if re.search(pat, texto_notas_full):
+                temas_cod.append(cod)
+                temas_lbl.append(etq)
+
+        estatus_low = estatus_fin.lower()
+        sub_low = sub_fin.lower()
+        parte_low = parte_fin.lower()
+        nota_fin = _limpiar(r_fin.get("Notes"), "")
+        es_cerrada = estatus_low in ("completed repair", "canceled", "closed", "cancelled")
+
+        dias_txt = f"{int(dias_act)}d" if pd.notna(dias_act) else ("Error >300d" if error_300 else "N/D")
+        delta_dias_txt = ""
+        if pd.notna(dias_act) and pd.notna(dias_ini) and n_cortes > 1:
+            delta_dias_txt = f" (pasó de {int(dias_ini)}d a {int(dias_act)}d)"
+
+        que_ha_pasado = [
+            f"- **Situación actual:** Orden en **`{estatus_fin}` / `{sub_fin}`**, repuesto **`{parte_fin}`** y antigüedad de **{dias_txt}**{delta_dias_txt}.",
+            f"- **Cobertura histórica:** **{n_cortes}** corte(s) entre **{_fmt_fecha(f_ini)}** y **{_fmt_fecha(f_fin)}** ({dias_seguimiento}d de seguimiento). "
+            + (
+                "Sigue activa en el último corte cargado."
+                if sigue_en_ultimo_corte
+                else f"**No aparece en el último corte ({_fmt_fecha(f_max_global)})**: revisar cierre, cancelación o salida de base."
+            ),
+        ]
+        if estatus_ini != estatus_fin or sub_ini != sub_fin:
+            que_ha_pasado.append(f"- **Evolución:** Inició en `{estatus_ini}` / `{sub_ini}` y avanzó a `{estatus_fin}` / `{sub_fin}`.")
+        elif n_cortes > 1:
+            que_ha_pasado.append(f"- **Estancamiento:** **{cortes_sin_cambio_sub} corte(s) consecutivos ({dias_en_subestado}d)** sin cambiar de subestado (`{sub_fin}`).")
+
+        if len(notas_hist_unicas) == 0:
+            que_ha_pasado.append("- **Notas:** Sin notas registradas en ningún corte.")
+        elif len(notas_hist_unicas) == 1 and n_cortes > 1:
+            aviso = " (en el último corte aparece vacía — posible sobrescritura)" if not nota_fin else " (sin actualización entre cortes)"
+            que_ha_pasado.append(f"- **Notas:** Solo **1 nota única** en {n_cortes} cortes{aviso}.")
+        else:
+            aviso = " — **en el corte actual está vacía** (se rescató el historial previo)." if not nota_fin else "."
+            que_ha_pasado.append(f"- **Notas:** **{len(notas_hist_unicas)} nota(s) distinta(s)** en el histórico{aviso}")
+
+        if temas_lbl:
+            que_ha_pasado.append(f"- **Temas detectados en notas:** {', '.join(temas_lbl)}.")
+        if solo_srv_portal:
+            que_ha_pasado.append("- **Interacción de usuarios:** Solo figura **`SRV_PORTAL`** (sin evidencia de último toque por agente humano).")
+        elif usuarios_seq:
+            que_ha_pasado.append(f"- **Usuarios que han intervenido:** {' → '.join(usuarios_seq[-5:])}.")
+        if error_300:
+            que_ha_pasado.append(f"- **Alerta de dato:** `Process_Days_Raw` marca **{int(dias_raw_fin) if pd.notna(dias_raw_fin) else dias_raw_fin}** (> 300d, posible error de fecha en SAP).")
+
+        acciones = []
+        ref_agente = f" (último usuario: {usr_fin})" if usr_fin and usr_fin.upper() not in ("SRV_PORTAL", "SIN USUARIO") else ""
+        ref_csa = f"CSA {csa}" if csa != "Sin centro" else "CSA asignado"
+        ref_tienda = f"Tienda {tienda}" if tienda != "Sin tienda" else "Distribuidor / Tienda"
+        ref_cliente = f"Cliente {cliente}" if cliente != "Sin cliente" else "Cliente final"
+
+        if not sigue_en_ultimo_corte or es_cerrada:
+            motivo_cierre = f"Orden en estatus `{estatus_fin}`" if es_cerrada else f"Ausente en corte {_fmt_fecha(f_max_global)}"
+            acciones.append({
+                "Prioridad": "Seguimiento",
+                "Que_Realizar": "Confirmar cierre definitivo en portal, validar factura/evidencia cargada y archivar seguimiento (solo reabrir si hay queja posterior).",
+                "A_Quien": f"Tracking / {ref_csa}{ref_agente}",
+                "Evidencia": motivo_cierre,
+            })
+        else:
+            if "riesgo" in temas_cod:
+                acciones.append({
+                    "Prioridad": "Crítica",
+                    "Que_Realizar": "Activar contención hoy mismo: contactar al cliente para informar estatus real, fecha compromiso y evitar escalamiento a DP / SIC.",
+                    "A_Quien": f"PQR / Risk Management + {ref_cliente}",
+                    "Evidencia": "Alerta de molestia, queja, DP o SIC en notas históricas.",
+                })
+            if "sin_stock" in temas_cod:
+                acciones.append({
+                    "Prioridad": "Alta",
+                    "Que_Realizar": "Confirmar ETA real de despacho del repuesto o escalar a reemplazo / carta cambio si no hay disponibilidad próxima.",
+                    "A_Quien": f"Logística / Repuestos + RMA / Cambios (copia {ref_csa})",
+                    "Evidencia": "Notas reportan demora, backorder o falta de inventario.",
+                })
+            if parte_low == "open":
+                acciones.append({
+                    "Prioridad": "Alta",
+                    "Que_Realizar": "Validar estado del pedido de repuesto (`Open`), número de guía y confirmación de recepción en taller.",
+                    "A_Quien": f"Tracking + Logística / Repuestos + {ref_csa}",
+                    "Evidencia": f"Parts 1 status = Open (antigüedad {dias_txt}).",
+                })
+            if parte_low == "free of charge" or "validat" in sub_low or "validacion" in temas_cod:
+                acciones.append({
+                    "Prioridad": "Alta",
+                    "Que_Realizar": "Destrabar aprobación interna de garantía / Free of Charge (revisar soportes fotográficos y factura) para autorizar despacho o reparación.",
+                    "A_Quien": f"Garantías / Validaciones FOC + {ref_csa}{ref_agente}",
+                    "Evidencia": f"Subestado `{sub_fin}` / Parte `{parte_fin}`.",
+                })
+            if "rma" in temas_cod or "refund" in sub_low:
+                acciones.append({
+                    "Prioridad": "Alta",
+                    "Que_Realizar": "Agilizar documentación de RMA / carta cambio o reembolso (validación con tienda, firma del cliente y entrega de soporte).",
+                    "A_Quien": f"RMA / Cambios + Dealers Support ({ref_tienda})",
+                    "Evidencia": f"Subestado `{sub_fin}` / mención de RMA, cambio o refund en notas.",
+                })
+            if "reparado" in temas_cod:
+                acciones.append({
+                    "Prioridad": "Alta",
+                    "Que_Realizar": "Exigir cargue inmediato de evidencias de reparación/entrega y ejecutar cierre administrativo de la ODS hoy mismo.",
+                    "A_Quien": f"{ref_csa} (seguimiento: Tracking)",
+                    "Evidencia": "Notas indican producto reparado pendiente de evidencias o cierre.",
+                })
+            if estatus_low == "assigned":
+                acciones.append({
+                    "Prioridad": "Alta",
+                    "Que_Realizar": "Confirmar aceptación inmediata de la orden por el taller o reasignar hoy a otro centro con capacidad.",
+                    "A_Quien": f"{ref_csa} (coordinación: Tracking)",
+                    "Evidencia": f"Order Status permanece en Assigned ({dias_txt}).",
+                })
+            if "sin_contacto" in temas_cod:
+                acciones.append({
+                    "Prioridad": "Media",
+                    "Que_Realizar": "Ejecutar reintento multicanal (llamada + WhatsApp + correo), validar teléfono con la tienda de origen y dejar evidencia.",
+                    "A_Quien": f"{ref_csa} + Dealers Support ({ref_tienda}) → {ref_cliente}",
+                    "Evidencia": "Notas reportan cliente sin respuesta / ilocalizable.",
+                })
+            if solo_srv_portal or ultimo_fue_portal:
+                acciones.append({
+                    "Prioridad": "Media",
+                    "Que_Realizar": "Asignar responsable humano para auditar la gestión real del taller y dejar nota actualizada con fecha compromiso en el portal.",
+                    "A_Quien": f"Tracking / Supervisor operativo (hoy figura {usr_fin})",
+                    "Evidencia": "Último movimiento bajo SRV_PORTAL sin toque de agente.",
+                })
+            if dias_en_subestado > 4 and n_cortes > 1:
+                acciones.append({
+                    "Prioridad": "Media",
+                    "Que_Realizar": f"Escalar el estancamiento de {dias_en_subestado}d en `{sub_fin}` y fijar siguiente hito con fecha exacta de revisión.",
+                    "A_Quien": f"Tracking + {ref_csa}{ref_agente}",
+                    "Evidencia": f"{cortes_sin_cambio_sub} cortes seguidos en `{sub_fin}`.",
+                })
+            if not nota_fin:
+                acciones.append({
+                    "Prioridad": "Media",
+                    "Que_Realizar": "Solicitar registro obligatorio de nota operativa en SAP/portal con avance real, bloqueo actual y próximo paso.",
+                    "A_Quien": f"{ref_csa}{ref_agente if ref_agente else f' / Creador {creador}'}",
+                    "Evidencia": "El último corte no tiene nota registrada.",
+                })
+            if error_300:
+                acciones.append({
+                    "Prioridad": "Media",
+                    "Que_Realizar": "Auditar fecha de creación vs. modificación de la ODS en SAP para corregir la antigüedad (> 300 días).",
+                    "A_Quien": f"Soporte Datos / Back Office Hisense (Creador: {creador})",
+                    "Evidencia": f"Process_Days_Raw = {int(dias_raw_fin) if pd.notna(dias_raw_fin) else dias_raw_fin}.",
+                })
+            if not acciones:
+                acciones.append({
+                    "Prioridad": "Seguimiento",
+                    "Que_Realizar": "Mantener monitoreo preventivo: confirmar fecha de visita/reparación y validar que no falten repuestos para cerrar dentro de SLA.",
+                    "A_Quien": f"{ref_csa} (monitoreo: Tracking)",
+                    "Evidencia": f"Caso activo en `{sub_fin}` ({dias_txt}) sin alertas críticas en notas.",
+                })
+
+        orden_prio = {"Crítica": 0, "Alta": 1, "Media": 2, "Seguimiento": 3}
+        acciones = sorted(acciones, key=lambda x: orden_prio.get(x["Prioridad"], 9))
+
+        if not sigue_en_ultimo_corte or es_cerrada:
+            nivel_alerta = "cerrada"
+        elif any(a["Prioridad"] == "Crítica" for a in acciones) or (pd.notna(dias_act) and dias_act >= 15):
+            nivel_alerta = "critica"
+        elif any(a["Prioridad"] == "Alta" for a in acciones) or (pd.notna(dias_act) and dias_act >= 7):
+            nivel_alerta = "alta"
+        else:
+            nivel_alerta = "ok"
+
+        ficha = {
+            "Order ID": oid_txt,
+            "Estatus actual": f"{estatus_fin} / {sub_fin}",
+            "Estatus inicial": f"{estatus_ini} / {sub_ini}",
+            "Antigüedad actual": dias_txt,
+            "Repuesto (Parts 1 status)": parte_fin,
+            "Cortes / Ventana": f"{n_cortes} corte(s) | {_fmt_fecha(f_ini)} → {_fmt_fecha(f_fin)} ({dias_seguimiento}d)",
+            "Días en subestado actual": f"{dias_en_subestado}d ({cortes_sin_cambio_sub} corte(s) en {sub_fin})",
+            "CSA (Service Provider)": csa,
+            "Tienda / Distribuidor": tienda,
+            "Región / Ciudad": f"{region} — {ciudad}" if ciudad else region,
+            "Cliente (End User)": cliente,
+            "Equipo (Categoría / Modelo)": f"{categoria} | {modelo} ({servicio})",
+            "Creado por / Último cambio": f"{creador} / {usr_fin} ({changed_on_fin})",
+        }
+
+        return {
+            "oid": oid_txt,
+            "df_hist": ord_df,
+            "ficha": ficha,
+            "que_ha_pasado": que_ha_pasado,
+            "eventos_cambio": eventos_cambio,
+            "notas_unicas": notas_hist_unicas,
+            "acciones": acciones,
+            "nivel_alerta": nivel_alerta,
+            "n_cortes": n_cortes,
+            "dias_act": dias_act,
+            "dias_en_sub": dias_en_subestado,
+            "estatus_fin": estatus_fin,
+            "sub_fin": sub_fin,
+            "parte_fin": parte_fin,
+            "usr_fin": usr_fin,
+            "solo_srv": solo_srv_portal,
+            "sigue_activa": sigue_en_ultimo_corte,
+        }
+
+    def _generar_excel_trazabilidad(info: dict, fecha_corte_str: str, df_busqueda_extra: pd.DataFrame = None) -> bytes:
+        import io
+        import re
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        from openpyxl.utils import get_column_letter
+
+        def _clean(val):
+            if pd.isna(val):
+                return ""
+            return re.sub(r"[\x00-\x08\x0b-\x0c\x0e-\x1f]", "", str(val))
+
+        def _clean_md(txt):
+            return _clean(txt).replace("**", "").replace("`", "").replace("*", "")
+
+        def _calc_height(text_val, chars_per_line=95, min_h=20, max_h=160):
+            s = _clean(text_val)
+            if not s:
+                return min_h
+            lineas = sum(
+                max(1, (len(ln) + chars_per_line - 1) // chars_per_line)
+                for ln in (s.splitlines() or [s])
+            )
+            return min(max_h, max(min_h, lineas * 14.5 + 4))
+
+        wb = Workbook()
+        fill_navy = PatternFill("solid", fgColor="0F172A")
+        fill_head = PatternFill("solid", fgColor="F1F5F9")
+        fill_zebra = PatternFill("solid", fgColor="F8FAFC")
+        fill_white = PatternFill("solid", fgColor="FFFFFF")
+        fill_warn = PatternFill("solid", fgColor="FFFBEB")
+        fill_info = PatternFill("solid", fgColor="EFF6FF")
+        fill_note = PatternFill("solid", fgColor="F0F9FF")
+        fills_prio = {
+            "Crítica": (PatternFill("solid", fgColor="FEE2E2"), Font(name="Calibri", size=10, bold=True, color="991B1B")),
+            "Alta": (PatternFill("solid", fgColor="FEF3C7"), Font(name="Calibri", size=10, bold=True, color="92400E")),
+            "Media": (PatternFill("solid", fgColor="DBEAFE"), Font(name="Calibri", size=10, bold=True, color="1E40AF")),
+            "Seguimiento": (PatternFill("solid", fgColor="DCFCE7"), Font(name="Calibri", size=10, bold=True, color="166534")),
+        }
+        thin = Side(border_style="thin", color="E2E8F0")
+        med = Side(border_style="medium", color="CBD5E1")
+        borde = Border(left=thin, right=thin, top=thin, bottom=thin)
+        borde_h = Border(left=thin, right=thin, top=thin, bottom=med)
+        f_title = Font(name="Calibri", size=13, bold=True, color="FFFFFF")
+        f_head = Font(name="Calibri", size=10, bold=True, color="334155")
+        f_lbl = Font(name="Calibri", size=10, bold=True, color="475569")
+        f_cell = Font(name="Calibri", size=10, bold=False, color="0F172A")
+        f_warn = Font(name="Calibri", size=11, bold=True, color="92400E")
+        f_info = Font(name="Calibri", size=11, bold=True, color="1E40AF")
+
+        ws1 = wb.active
+        ws1.title = "Resumen del Caso"
+        ws1.views.sheetView[0].showGridLines = False
+        ws1.merge_cells("A1:D1")
+        ct = ws1["A1"]
+        ct.value = f"Trazabilidad y Diagnóstico — ODS {info['oid']} (Base al {fecha_corte_str})"
+        ct.font = f_title
+        ct.fill = fill_navy
+        ct.alignment = Alignment(horizontal="left", vertical="center")
+        ws1.row_dimensions[1].height = 28
+
+        r = 3
+        ws1.merge_cells(start_row=r, start_column=1, end_row=r, end_column=4)
+        cf = ws1.cell(row=r, column=1, value="1. Ficha del Caso")
+        cf.font = f_head
+        cf.fill = fill_head
+        for ci in range(1, 5):
+            ws1.cell(row=r, column=ci).border = borde_h
+        ws1.row_dimensions[r].height = 22
+        r += 1
+
+        for idx_f, (k_f, v_f) in enumerate(info["ficha"].items()):
+            fill_row = fill_white if idx_f % 2 == 0 else fill_zebra
+            ck = ws1.cell(row=r, column=1, value=_clean(k_f))
+            ck.font = f_lbl
+            ck.fill = fill_row
+            ck.border = borde
+            ck.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            ws1.merge_cells(start_row=r, start_column=2, end_row=r, end_column=4)
+            cv = ws1.cell(row=r, column=2, value=_clean(v_f))
+            cv.data_type = "s"
+            cv.number_format = "@"
+            cv.font = f_cell
+            cv.fill = fill_row
+            cv.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            for ci in range(2, 5):
+                ws1.cell(row=r, column=ci).border = borde
+            ws1.row_dimensions[r].height = _calc_height(v_f, chars_per_line=95, min_h=19)
+            r += 1
+
+        def _escribir_lista(fila_ini, titulo, lineas, f_sec, fill_sec):
+            ws1.merge_cells(start_row=fila_ini, start_column=1, end_row=fila_ini, end_column=4)
+            cs = ws1.cell(row=fila_ini, column=1, value=titulo)
+            cs.font = f_sec
+            cs.fill = fill_sec
+            for ci in range(1, 5):
+                ws1.cell(row=fila_ini, column=ci).border = borde
+            ws1.row_dimensions[fila_ini].height = 24
+            rf = fila_ini + 1
+            for ln in lineas:
+                txt_ln = _clean_md(ln)
+                ws1.merge_cells(start_row=rf, start_column=1, end_row=rf, end_column=4)
+                cl = ws1.cell(row=rf, column=1, value=txt_ln)
+                cl.data_type = "s"
+                cl.number_format = "@"
+                cl.font = f_cell
+                cl.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+                for ci in range(1, 5):
+                    ws1.cell(row=rf, column=ci).border = borde
+                ws1.row_dimensions[rf].height = _calc_height(txt_ln, chars_per_line=118, min_h=20)
+                rf += 1
+            return rf
+
+        r += 1
+        r = _escribir_lista(r, "2. ¿Qué ha pasado? (Diagnóstico)", info["que_ha_pasado"], f_warn, fill_warn)
+        r += 1
+        r = _escribir_lista(r, "3. Cambios Reales Detectados entre Descargas", info["eventos_cambio"], f_info, fill_info)
+
+        r += 1
+        ws1.merge_cells(start_row=r, start_column=1, end_row=r, end_column=4)
+        cp = ws1.cell(row=r, column=1, value="4. Plan de Acción — ¿Qué debemos realizar y a quién?")
+        cp.font = f_info
+        cp.fill = fill_info
+        for ci in range(1, 5):
+            ws1.cell(row=r, column=ci).border = borde
+        ws1.row_dimensions[r].height = 24
+        r += 1
+
+        for ci, h_txt in enumerate(["Prioridad", "Qué debemos realizar", "A quién (Responsable / Escalamiento)", "Evidencia"], start=1):
+            hc = ws1.cell(row=r, column=ci, value=h_txt)
+            hc.font = f_head
+            hc.fill = fill_head
+            hc.border = borde_h
+            hc.alignment = Alignment(horizontal="center" if ci == 1 else "left", vertical="center", wrap_text=True)
+        ws1.row_dimensions[r].height = 24
+        r += 1
+
+        for acc in info["acciones"]:
+            prio = acc["Prioridad"]
+            p_fill, p_font = fills_prio.get(prio, (fill_white, f_cell))
+            c1 = ws1.cell(row=r, column=1, value=prio)
+            c1.fill = p_fill
+            c1.font = p_font
+            c1.alignment = Alignment(horizontal="center", vertical="top", wrap_text=True)
+            c1.border = borde
+            for ci, key in [(2, "Que_Realizar"), (3, "A_Quien"), (4, "Evidencia")]:
+                cc = ws1.cell(row=r, column=ci, value=_clean_md(acc[key]))
+                cc.data_type = "s"
+                cc.number_format = "@"
+                cc.font = f_cell
+                cc.fill = fill_white
+                cc.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+                cc.border = borde
+            ws1.row_dimensions[r].height = max(
+                _calc_height(acc["Que_Realizar"], chars_per_line=46, min_h=24),
+                _calc_height(acc["A_Quien"], chars_per_line=32, min_h=24),
+                _calc_height(acc["Evidencia"], chars_per_line=28, min_h=24),
+            )
+            r += 1
+
+        if info["notas_unicas"]:
+            r += 1
+            ws1.merge_cells(start_row=r, start_column=1, end_row=r, end_column=4)
+            cn = ws1.cell(row=r, column=1, value="5. Notas Únicas Registradas en el Histórico (anti-sobrescritura)")
+            cn.font = f_head
+            cn.fill = fill_note
+            for ci in range(1, 5):
+                ws1.cell(row=r, column=ci).border = borde
+            ws1.row_dimensions[r].height = 22
+            r += 1
+            for ci, h_n in [(1, "Fecha Corte"), (2, "Nota Completa"), (3, "Subestado"), (4, "Usuario")]:
+                hc = ws1.cell(row=r, column=ci, value=h_n)
+                hc.font = f_head
+                hc.fill = fill_head
+                hc.border = borde_h
+                hc.alignment = Alignment(horizontal="left", vertical="center")
+            ws1.row_dimensions[r].height = 21
+            r += 1
+            for n_item in info["notas_unicas"]:
+                for ci, val_n in [(1, n_item["Fecha"]), (2, n_item["Nota"]), (3, n_item["In Progress"]), (4, n_item["Changed by"])]:
+                    cc = ws1.cell(row=r, column=ci, value=_clean(val_n))
+                    cc.data_type = "s"
+                    cc.number_format = "@"
+                    cc.font = f_cell
+                    cc.fill = fill_white
+                    cc.border = borde
+                    cc.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+                ws1.row_dimensions[r].height = _calc_height(n_item["Nota"], chars_per_line=48, min_h=22, max_h=180)
+                r += 1
+
+        ws1.column_dimensions["A"].width = 24
+        ws1.column_dimensions["B"].width = 50
+        ws1.column_dimensions["C"].width = 35
+        ws1.column_dimensions["D"].width = 32
+
+        def _escribir_hoja_tabla(nombre_hoja, df_tab, cols_orden):
+            ws = wb.create_sheet(title=nombre_hoja)
+            ws.views.sheetView[0].showGridLines = False
+            cols_use = [c for c in cols_orden if c in df_tab.columns]
+            labels = {
+                "Fecha_Descarga": "Fecha Descarga",
+                "Process_Days_Raw": "Process Days",
+                "Cambios_vs_Corte_Anterior": "Cambios vs. Corte Anterior",
+            }
+            anchos = {
+                "Fecha_Descarga": 15, "Order ID": 14, "Region_Nombre": 17, "Tienda_Nombre": 28,
+                "Service Provider": 30, "Changed by": 15, "Created By": 15, "Service type": 14,
+                "Order Status": 15, "In Progress": 20, "Parts 1 status": 16, "Process_Days_Raw": 14,
+                "Cambios_vs_Corte_Anterior": 42, "Category": 11, "Model Number": 16,
+                "END USER NAME": 22, "Notes": 54,
+            }
+            cols_wrap = {"Notes", "Cambios_vs_Corte_Anterior", "Service Provider", "Tienda_Nombre"}
+            ws.row_dimensions[1].height = 26
+            for ci, c_name in enumerate(cols_use, start=1):
+                hc = ws.cell(row=1, column=ci, value=labels.get(c_name, c_name))
+                hc.font = f_head
+                hc.fill = fill_head
+                hc.border = borde_h
+                hc.alignment = Alignment(horizontal="right" if c_name == "Process_Days_Raw" else "left", vertical="center", wrap_text=True)
+
+            for r_idx, (_, rv) in enumerate(df_tab.iterrows(), start=2):
+                fill_f = fill_white if r_idx % 2 == 0 else fill_zebra
+                max_h_row = 20
+                for ci, c_name in enumerate(cols_use, start=1):
+                    raw_v = rv[c_name]
+                    cc = ws.cell(row=r_idx, column=ci)
+                    cc.font = f_cell
+                    cc.fill = fill_f
+                    cc.border = borde
+                    if c_name == "Fecha_Descarga":
+                        ts = pd.to_datetime(raw_v, errors="coerce")
+                        if pd.notna(ts):
+                            cc.value = ts.to_pydatetime()
+                            cc.number_format = "dd/mm/yyyy"
+                        else:
+                            cc.value = ""
+                        cc.alignment = Alignment(horizontal="center", vertical="top")
+                    elif c_name == "Process_Days_Raw":
+                        nv = pd.to_numeric(raw_v, errors="coerce")
+                        if pd.notna(nv):
+                            nf = float(nv)
+                            cc.value = int(nf) if nf.is_integer() else round(nf, 1)
+                            cc.number_format = "0" if nf.is_integer() else "0.0"
+                        else:
+                            cc.value = ""
+                        cc.alignment = Alignment(horizontal="right", vertical="top")
+                    elif c_name == "Order ID":
+                        cc.value = _clean(raw_v)
+                        cc.data_type = "s"
+                        cc.number_format = "@"
+                        cc.alignment = Alignment(horizontal="right", vertical="top")
+                    else:
+                        txt_v = _clean(raw_v)
+                        cc.value = txt_v
+                        cc.data_type = "s"
+                        cc.number_format = "@"
+                        usa_wrap = c_name in cols_wrap
+                        cc.alignment = Alignment(horizontal="left", vertical="top", wrap_text=usa_wrap)
+                        if usa_wrap and txt_v:
+                            h_est = _calc_height(txt_v, chars_per_line=max(24, anchos.get(c_name, 30) - 2), min_h=20, max_h=160)
+                            if h_est > max_h_row:
+                                max_h_row = h_est
+                ws.row_dimensions[r_idx].height = max_h_row
+
+            for ci, c_name in enumerate(cols_use, start=1):
+                ws.column_dimensions[get_column_letter(ci)].width = anchos.get(c_name, 16)
+            ws.freeze_panes = "A2"
+            if cols_use:
+                ws.auto_filter.ref = f"A1:{get_column_letter(len(cols_use))}{len(df_tab) + 1}"
+
+        cols_excel_ord = [
+            "Fecha_Descarga", "Order ID", "Process_Days_Raw", "Order Status", "In Progress",
+            "Parts 1 status", "Cambios_vs_Corte_Anterior", "Changed by", "Created By",
+            "Service Provider", "Tienda_Nombre", "Region_Nombre",
+            "Service type", "Category", "Model Number", "END USER NAME", "Notes",
+        ]
+        _escribir_hoja_tabla("Histórico ODS", info["df_hist"], cols_excel_ord)
+        if df_busqueda_extra is not None and not df_busqueda_extra.empty:
+            cols_excel_all = [c for c in cols_excel_ord if c != "Cambios_vs_Corte_Anterior"]
+            _escribir_hoja_tabla("Búsqueda Completa", df_busqueda_extra, cols_excel_all)
+
+        buffer = io.BytesIO()
+        wb.save(buffer)
+        buffer.seek(0)
+        return buffer.getvalue()
+
     if criterio.strip():
         q = criterio.strip()
         mask = (
-            df["Order ID"].str.contains(q, case=False, na=False)
-            | df["END USER NAME"].str.contains(q, case=False, na=False)
-            | df["Model Number"].str.contains(q, case=False, na=False)
-            | df["Service Provider"].str.contains(q, case=False, na=False)
-            | df["Changed by"].str.contains(q, case=False, na=False)
-            | df["Created By"].str.contains(q, case=False, na=False)
+            df["Order ID"].str.contains(q, case=False, na=False, regex=False)
+            | df["END USER NAME"].str.contains(q, case=False, na=False, regex=False)
+            | df["Model Number"].str.contains(q, case=False, na=False, regex=False)
+            | df["Service Provider"].str.contains(q, case=False, na=False, regex=False)
+            | df["Changed by"].str.contains(q, case=False, na=False, regex=False)
+            | df["Created By"].str.contains(q, case=False, na=False, regex=False)
         )
         hist = df[mask].sort_values(["Order ID", "Fecha_Descarga"]).copy()
         if hist.empty:
             st.warning("No se encontraron registros con ese criterio de búsqueda.")
         else:
-            hist["Fecha_Descarga"] = hist["Fecha_Descarga"].dt.strftime("%d/%m/%Y")
+            ordenes_unicas = sorted(hist["Order ID"].dropna().astype(str).unique().tolist())
+            if len(ordenes_unicas) == 1:
+                oid_sel = ordenes_unicas[0]
+                filtrar_tabla_sel = False
+            else:
+                st.info(f"Se encontraron **{len(hist)}** registros en **{len(ordenes_unicas)}** órdenes distintas.")
+                c_sel1, c_sel2 = st.columns([2, 1])
+                with c_sel1:
+                    oid_sel = st.selectbox(
+                        "Selecciona la Order ID para ver el resumen del caso y su plan de acción:",
+                        options=ordenes_unicas,
+                        key="sel_oid_resumen_traza",
+                    )
+                with c_sel2:
+                    filtrar_tabla_sel = st.checkbox(
+                        "Mostrar solo esta orden en la tabla inferior",
+                        value=False,
+                        key="chk_filtrar_tabla_traza",
+                    )
+
+            df_ord_sel = hist[hist["Order ID"].astype(str) == str(oid_sel)].copy()
+            fecha_max_global = pd.to_datetime(df["Fecha_Descarga"], errors="coerce").max()
+            info_traza = _analizar_trazabilidad_orden(df_ord_sel, fecha_max_global, oid_sel)
+
+            c_tr_tit, c_tr_btn = st.columns([3, 1])
+            with c_tr_tit:
+                st.markdown(f"### 📋 Resumen Ejecutivo del Caso — ODS `{info_traza['oid']}`")
+            with c_tr_btn:
+                f_corte_str = pd.Timestamp(fecha_max_global).strftime("%d/%m/%Y") if pd.notna(fecha_max_global) else "N/D"
+                f_file_str = pd.Timestamp(fecha_max_global).strftime("%Y%m%d") if pd.notna(fecha_max_global) else "sin_fecha"
+                slug_oid = "".join(ch for ch in str(info_traza["oid"]) if ch.isalnum() or ch in ("_", "-"))
+                df_extra_xl = hist if len(ordenes_unicas) > 1 else None
+                try:
+                    xlsx_traza = _generar_excel_trazabilidad(info_traza, f_corte_str, df_busqueda_extra=df_extra_xl)
+                    st.download_button(
+                        label="⬇️ Descargar trazabilidad (.xlsx)",
+                        data=xlsx_traza,
+                        file_name=f"trazabilidad_hisense_ODS_{slug_oid}_{f_file_str}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key=f"btn_dl_traza_{slug_oid}",
+                    )
+                except ModuleNotFoundError:
+                    st.caption("Falta `openpyxl` para `.xlsx`; se habilitó respaldo `.csv`.")
+                    st.download_button(
+                        label="⬇️ Descargar trazabilidad (.csv)",
+                        data=info_traza["df_hist"].to_csv(index=False).encode("utf-8-sig"),
+                        file_name=f"trazabilidad_hisense_ODS_{slug_oid}_{f_file_str}.csv",
+                        mime="text/csv",
+                        key=f"btn_dl_traza_csv_{slug_oid}",
+                    )
+
+            delta_usr = (
+                "Solo SRV_PORTAL" if info_traza["solo_srv"]
+                else ("Sin usuario registrado" if info_traza["usr_fin"] == "Sin usuario" else "Con toque de usuario")
+            )
+            t_m1, t_m2, t_m3, t_m4, t_m5 = st.columns(5)
+            dias_val = info_traza["dias_act"]
+            t_m1.metric("Estatus Actual", info_traza["estatus_fin"], delta=info_traza["sub_fin"], delta_color="off")
+            t_m2.metric("Antigüedad", f"{int(dias_val)} d" if pd.notna(dias_val) else "N/D", delta=f"{info_traza['dias_en_sub']}d en subestado", delta_color="inverse" if info_traza["dias_en_sub"] > 4 else "off")
+            t_m3.metric("Repuesto", info_traza["parte_fin"], delta="Requiere seguimiento" if info_traza["parte_fin"].lower() in ("open", "free of charge") else "Sin alerta parte", delta_color="inverse" if info_traza["parte_fin"].lower() in ("open", "free of charge") else "off")
+            t_m4.metric("Cortes Observados", f"{info_traza['n_cortes']}", delta="Activa en último corte" if info_traza["sigue_activa"] else "No está en último corte", delta_color="off")
+            t_m5.metric("Último Usuario", info_traza["usr_fin"], delta=delta_usr, delta_color="inverse" if info_traza["solo_srv"] else "off")
+
+            c_diag1, c_diag2 = st.columns(2)
+            with c_diag1:
+                texto_diag = "**🔍 ¿Qué ha pasado con este caso?**\n\n" + "\n".join(info_traza["que_ha_pasado"])
+                if info_traza["nivel_alerta"] == "critica":
+                    st.error(texto_diag)
+                elif info_traza["nivel_alerta"] == "alta":
+                    st.warning(texto_diag)
+                else:
+                    st.success(texto_diag)
+
+            with c_diag2:
+                st.info(
+                    "**📌 Cambios reales entre descargas**\n\n"
+                    + "\n".join(f"- {ev}" for ev in info_traza["eventos_cambio"])
+                )
+
+            with st.expander("🗂️ Ficha del Caso y Notas Únicas Rescatadas", expanded=False):
+                c_f1, c_f2 = st.columns(2)
+                f_items = list(info_traza["ficha"].items())
+                mitad = (len(f_items) + 1) // 2
+                with c_f1:
+                    st.markdown("\n".join(f"- **{k}:** {v}" for k, v in f_items[:mitad]))
+                with c_f2:
+                    st.markdown("\n".join(f"- **{k}:** {v}" for k, v in f_items[mitad:]))
+                if info_traza["notas_unicas"]:
+                    st.markdown("**Notas únicas registradas (incluye notas previas si SAP las sobrescribió):**")
+                    st.dataframe(pd.DataFrame(info_traza["notas_unicas"]), use_container_width=True, hide_index=True)
+
+            st.markdown("**🛠️ Plan de Acción: ¿Qué debemos realizar y a quién?**")
+            df_acciones_show = pd.DataFrame(info_traza["acciones"]).rename(
+                columns={
+                    "Que_Realizar": "Qué debemos realizar",
+                    "A_Quien": "A quién (Responsable / Escalamiento)",
+                }
+            )
+            st.dataframe(
+                df_acciones_show,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Prioridad": st.column_config.TextColumn("Prioridad", width="small"),
+                    "Qué debemos realizar": st.column_config.TextColumn("Qué debemos realizar", width="large"),
+                    "A quién (Responsable / Escalamiento)": st.column_config.TextColumn("A quién (Responsable / Escalamiento)", width="medium"),
+                    "Evidencia": st.column_config.TextColumn("Evidencia", width="medium"),
+                },
+            )
+
+            st.markdown("**📜 Histórico Descarga por Descarga**")
+            hist_base = df_ord_sel.copy() if (len(ordenes_unicas) > 1 and filtrar_tabla_sel) else hist.copy()
+            hist_base["Fecha_Descarga"] = pd.to_datetime(hist_base["Fecha_Descarga"], errors="coerce").dt.strftime("%d/%m/%Y")
             cols_h = [
                 c for c in [
                     "Fecha_Descarga", "Order ID", "Region_Nombre", "Tienda_Nombre",
                     "Service Provider", "Changed by", "Created By", "Service type", "Order Status", "In Progress",
                     "Parts 1 status", "Process_Days_Raw", "Category", "Model Number", "END USER NAME", "Notes"
-                ] if c in hist.columns
+                ] if c in hist_base.columns
             ]
-            st.dataframe(hist[cols_h], use_container_width=True, hide_index=True)
-
+            st.dataframe(hist_base[cols_h], use_container_width=True, hide_index=True)
 # ==============================================================================
 # TAB 7: ESTANCAMIENTO POR USUARIO (`Changed by`) Y REGIÓN
 # ==============================================================================
